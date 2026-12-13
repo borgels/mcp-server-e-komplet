@@ -1,0 +1,2468 @@
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod/v4';
+import {
+  CREATE_TOOL_ANNOTATIONS,
+  READ_TOOL_ANNOTATIONS,
+  UNTRUSTED_CONTENT_NOTE,
+  UNTRUSTED_RESULT_NOTE,
+  WRITE_TOOL_ANNOTATIONS,
+} from '../ekomplet/annotations.js';
+import { assertAuditLogWritable, auditTarget, newRequestId, writeAuditEvent } from '../ekomplet/audit.js';
+import { readOnlyClient, type UpstreamClient } from '../ekomplet/client.js';
+import type { ActAs } from '../act-as.js';
+import { formatUnknownError, nestedFailureText, type SecretRedactor } from '../errors.js';
+import type { FunctionId } from '../functions.js';
+import { batchChangedNothing, batchItems, batchOutputShape, batchSummary, BatchRowNotSentError, type BatchOutcome } from '../batch.js';
+import {
+  checkInputPolicy,
+  checkToolPolicy,
+  isToolDisabled,
+  redactInScope,
+  runInCallScope,
+  TOOL_PREFIX,
+  validatePolicyConfig,
+} from '../ekomplet/policy.js';
+import {
+  asObject,
+  compact,
+  dateSchema,
+  dateTime,
+  dateTimeSchema,
+  filterSchema,
+  guidSchema,
+  intId,
+  listQuery,
+  longText,
+  money,
+  myFitterId,
+  P,
+  pageShape,
+  periodShape,
+  quantity,
+  readAnswer,
+  rowsOf,
+  seg,
+  sendRows,
+  shortText,
+  uniqueBy,
+  writeAnswer,
+} from '../ekomplet/api.js';
+import {
+  deleteDraftInvoiceLines,
+  deleteDraftInvoices,
+  hoursSummary,
+  hoursSummaryShape,
+  missingHours,
+  missingHoursShape,
+  projectEconomy,
+  projectEconomyShape,
+} from '../ekomplet/economy.js';
+
+type ToolAnnotations = typeof READ_TOOL_ANNOTATIONS | typeof WRITE_TOOL_ANNOTATIONS | typeof CREATE_TOOL_ANNOTATIONS;
+
+/**
+ * One upstream request a tool may make: `read` or `write`, the HTTP method
+ * and the path template relative to the base URL (`{name}` marks a
+ * caller-supplied segment). Published in the gateway tool catalog so a host
+ * can see what each tool touches; keep it in step with the handler.
+ */
+export interface UpstreamOperation {
+  access: 'read' | 'write';
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+  path: string;
+}
+
+/** A client that carries the redactor of its instance (EkompletClient does). */
+export interface RedactingClient extends UpstreamClient {
+  readonly redactor: SecretRedactor;
+}
+
+/**
+ * One definition per tool, shared by the MCP server and the gateway entry
+ * point: same input schema, same handler, same policy and audit path.
+ */
+export interface ToolDefinition<S extends z.ZodRawShape = z.ZodRawShape> {
+  /** MCP tool name (`ekomplet_*`). The gateway exposes it without the prefix. */
+  name: string;
+  title: string;
+  description: string;
+  inputShape: S;
+  /** Strict object built from inputShape: unknown arguments are rejected. */
+  inputSchema: z.ZodObject;
+  /**
+   * The fixed form of the tool's answer (MCP outputSchema), when it has one: the handler maps the vendor's response
+   * into exactly this shape (src/ekomplet/invoices.ts has the conventions for amounts and dates). Declared on the MCP
+   * server's tool and in the gateway catalog; an answer that does not fit is never refused, it goes on as text only
+   * (mcpToolResult). Leave it out for a tool that passes the vendor's data on as it is.
+   */
+  outputShape?: z.ZodRawShape;
+  /** Strict object built from outputShape. */
+  outputSchema?: z.ZodObject;
+  annotations: ToolAnnotations;
+  /** Whether the result carries upstream content (vs. server metadata). */
+  returnsUpstreamContent: boolean;
+  /** Short human-readable summary used by the gateway result text. */
+  summary: string;
+  /** Every upstream request the handler may make. */
+  upstream: readonly UpstreamOperation[];
+  /**
+   * True when the tool can read more than its name says: anything in the
+   * system, chosen by the input (a generic get-by-path, a raw query).
+   * Published as `broad` in the gateway catalog, so a host that grants tools
+   * per role gives it only to roles that may read everything. Default false.
+   */
+  broad?: boolean;
+  /**
+   * A batch tool (src/batch.ts): its input has `items` with 1 to `maxItems` rows, and its answer one outcome per row.
+   * `itemLogFields` names the fields of a row that a host may log per row before the call (ids and numbers, never
+   * free text). Published as `batch` in the gateway catalog.
+   */
+  batch?: { maxItems: number; itemLogFields: readonly string[] };
+  /**
+   * The business functions the tool carries out against the vendor's API (src/functions.ts), published as `functions`
+   * in the gateway catalog so a host can warn about segregation of duties. A read tool has `[]`. A write tool that
+   * carries out none of them also has `[]`, with a comment saying so. A tool that does two (creates a supplier and sets
+   * its bank details) names both.
+   */
+  functions: readonly FunctionId[];
+  /**
+   * Read-only tools (readOnlyHint) receive a client view that refuses
+   * non-GET requests, so a mis-annotated tool cannot write.
+   */
+  handler: (client: UpstreamClient, input: z.infer<z.ZodObject<S>>) => Promise<unknown>;
+}
+
+function defineTool<S extends z.ZodRawShape>(definition: Omit<ToolDefinition<S>, 'inputSchema' | 'outputSchema'>): ToolDefinition {
+  const description = definition.returnsUpstreamContent
+    ? `${definition.description} ${UNTRUSTED_CONTENT_NOTE}`
+    : definition.description;
+  return {
+    ...definition,
+    description,
+    inputSchema: z.strictObject(definition.inputShape),
+    ...(definition.outputShape ? { outputSchema: z.strictObject(definition.outputShape) } : {}),
+  } as unknown as ToolDefinition;
+}
+
+const id = (what: string) => intId.describe(`The ${what}'s id in E-Komplet.`);
+
+/** One tool row of the table; `t` adds the prefix and the vendor name in the title. */
+function t<S extends z.ZodRawShape>(
+  name: string,
+  title: string,
+  definition: Omit<ToolDefinition<S>, 'name' | 'title' | 'inputSchema' | 'outputSchema' | 'returnsUpstreamContent' | 'summary'> & {
+    summary?: string;
+    returnsUpstreamContent?: boolean;
+  },
+): ToolDefinition {
+  return defineTool({
+    returnsUpstreamContent: true,
+    summary: `${title}.`,
+    ...definition,
+    name: `${TOOL_PREFIX}${name}`,
+    title: `${title} (E-Komplet)`,
+  } as Omit<ToolDefinition<S>, 'inputSchema' | 'outputSchema'>);
+}
+
+const read = (path: string): UpstreamOperation => ({ access: 'read', method: 'GET', path });
+const search = (path: string): UpstreamOperation => ({ access: 'read', method: 'POST', path });
+const write = (method: UpstreamOperation['method'], path: string): UpstreamOperation => ({ access: 'write', method, path });
+
+const filter = filterSchema.optional();
+const CHANGE_NOTE = 'Requires write access on this instance.';
+
+/* ------------------------------------------------------------------ setup lists */
+
+/** The site's setup lists, read with ekomplet_list_setup: path, and whether the list is paged. */
+const SETUP: Record<string, { path: string; byId: boolean; paged: boolean }> = {
+  project_groups: { path: `${P}/projectgroups`, byId: true, paged: true },
+  price_groups: { path: `${P}/pricegroups`, byId: true, paged: true },
+  profit_groups: { path: `${P}/profitgroups`, byId: true, paged: true },
+  employee_categories: { path: `${P}/fittercategories`, byId: true, paged: true },
+  cost_codes: { path: `${P}/costcodes`, byId: true, paged: false },
+  cost_code_templates: { path: `${P}/costcodetemplates`, byId: true, paged: false },
+  sum_cost_codes: { path: `${P}/sumcostcodes`, byId: true, paged: false },
+  departments: { path: `${P}/dimensiondepartments`, byId: true, paged: true },
+  carriers: { path: `${P}/dimensioncarriers`, byId: true, paged: true },
+  purposes: { path: `${P}/dimensionpurposes`, byId: true, paged: true },
+  financial_years: { path: `${P}/financialyears`, byId: true, paged: true },
+  calendar_categories: { path: `${P}/calendarevents/categories`, byId: false, paged: false },
+  worksheet_status_templates: { path: `${P}/worksheets/secondarystatustemplates`, byId: false, paged: false },
+  roles: { path: `${P}/roles`, byId: false, paged: false },
+  deleted_entity_types: { path: `${P}/deletedentities/types`, byId: false, paged: false },
+};
+const SETUP_KINDS = Object.keys(SETUP) as [string, ...string[]];
+
+/* ------------------------------------------------------------------ write rows */
+
+const addressSchema = z.strictObject({
+  address: shortText(200).optional(),
+  address2: shortText(200).optional(),
+  zipCode: shortText(20).optional(),
+  city: shortText(100).optional(),
+  countryCode: z.string().regex(/^[A-Za-z]{2}$/).optional().describe('Two-letter country code, for example DK.'),
+});
+
+const contactSchema = z.strictObject({
+  id: intId.optional().describe('An existing contact person; leave out to create one.'),
+  name: shortText(200).optional(),
+  phone: shortText(50).optional(),
+  email: z.string().trim().max(254).optional(),
+});
+
+const hourRow = z.strictObject({
+  employeeId: id('employee').describe('The employee (fitter) the hours are for.'),
+  projectId: id('project'),
+  date: dateSchema.describe('The day of the work (YYYY-MM-DD).'),
+  hours: z.number().finite().min(-24).max(24).describe('Hours, for example 7.5. A negative number corrects an earlier registration.'),
+  employeeCategoryId: intId.optional().describe('The employee category (montørkategori), from ekomplet_list_setup employee_categories.'),
+  hourRate: money.optional().describe('Hour rate; leave out to use the one E-Komplet sets.'),
+  note: longText(1000).optional(),
+  projectCostCodeId: intId.optional().describe("The cost code (art) on the project, when the hours go to one."),
+});
+type HourRow = z.infer<typeof hourRow>;
+
+function hourBody(row: HourRow, fitterHourId?: number) {
+  return compact({
+    fitterHourID: fitterHourId,
+    date: dateTime(row.date),
+    fitterID: row.employeeId,
+    projectID: row.projectId,
+    fitterCategoryID: row.employeeCategoryId,
+    count: row.hours,
+    hourRate: row.hourRate,
+    note: row.note,
+    projectCostCodeID: row.projectCostCodeId,
+  });
+}
+
+const myHourRow = hourRow.omit({ employeeId: true });
+
+const worksheetRow = z.strictObject({
+  projectId: id('project'),
+  employeeId: intId.optional().describe('The employee who does the work; 1 is E-Komplet\'s shared "common tasks".'),
+  startDate: dateSchema.optional(),
+  startTime: dateTimeSchema.optional().describe('Start time (YYYY-MM-DDTHH:MM).'),
+  description: longText(4000).optional().describe('What is to be done.'),
+  employeeNote: longText(2000).optional(),
+  contactPersonId: intId.optional(),
+  address: addressSchema.optional(),
+  addressNote: longText(1000).optional(),
+  contactNote: longText(1000).optional(),
+  calendarEvent: z
+    .strictObject({
+      title: shortText(200).optional(),
+      description: longText(2000).optional(),
+      start: dateTimeSchema,
+      end: dateTimeSchema,
+      isAllDay: z.boolean().optional(),
+      categoryId: intId.optional(),
+      isLocked: z.boolean().optional().describe('A fixed appointment that cannot be moved.'),
+      employeeIds: z.array(intId).max(50).optional(),
+    })
+    .optional()
+    .describe('Put the worksheet in the calendar.'),
+});
+type WorksheetRow = z.infer<typeof worksheetRow>;
+
+const worksheetUpdateRow = z.strictObject({
+  worksheetId: id('worksheet'),
+  employeeId: intId.optional(),
+  projectId: intId.optional(),
+  startDate: dateSchema.optional(),
+  status: z.enum(['not_started', 'in_progress', 'partially_completed']).optional().describe('E-Komplet only lets the API set these three.'),
+  description: longText(4000).optional(),
+  employeeNote: longText(2000).optional(),
+  projectCostCodeId: intId.optional(),
+  addressId: intId.optional().describe('Use an existing work address.'),
+  address: shortText(200).optional(),
+  address2: shortText(200).optional(),
+  zipCode: shortText(20).optional(),
+  addressNote: longText(1000).optional(),
+  contactPersonId: intId.optional().describe('Use an existing contact person.'),
+  contactName: shortText(200).optional(),
+  contactPhone: shortText(50).optional(),
+  contactEmail: z.string().trim().max(254).optional(),
+  contactNote: longText(1000).optional(),
+});
+type WorksheetUpdateRow = z.infer<typeof worksheetUpdateRow>;
+
+const WORKSHEET_STATUS = { not_started: 0, in_progress: 1, partially_completed: 2 } as const;
+
+const offerFields = {
+  title: shortText(300).optional(),
+  description: longText(8000).optional(),
+  note: longText(4000).optional(),
+  offerNumber: shortText(50).optional().describe('Leave out to take the next number in the site\'s series.'),
+  customerId: intId.optional().describe('The customer (debitor). Not together with the quick customer fields.'),
+  quickCustomerName: shortText(200).optional().describe('A customer without a debitor.'),
+  quickCustomerEmail: z.string().trim().max(254).optional(),
+  quickCustomerPhone: shortText(50).optional(),
+  contactPersonId: intId.optional().describe("A contact person of the offer's customer."),
+  responsibleAtCustomer: shortText(200).optional(),
+  customerAddress: shortText(300).optional(),
+  customerZipCodeId: intId.optional(),
+  workAddress: shortText(300).optional(),
+  workZipCodeId: intId.optional(),
+  responsibleUserId: guidSchema.optional(),
+  sellerId: intId.optional(),
+  departmentId: intId.optional(),
+  carrierId: intId.optional(),
+  purposeId: intId.optional(),
+  startDate: dateSchema.optional(),
+  endDate: dateSchema.optional(),
+  validUntilDate: dateSchema.optional(),
+  followUpDate: dateSchema.optional(),
+  offerInvoiceTypeId: intId.optional(),
+  priceGroupId: intId.optional().describe('Not together with customerId: the price group then follows the customer.'),
+  profitGroupId: intId.optional().describe('Not together with customerId.'),
+  costCodeTemplateId: intId.optional(),
+  paymentTermId: intId.optional(),
+  cashDiscountId: intId.optional(),
+};
+type OfferFields = { [K in keyof typeof offerFields]?: z.infer<(typeof offerFields)[K]> };
+
+function offerBody(input: OfferFields) {
+  return compact({
+    title: input.title,
+    description: input.description,
+    note: input.note,
+    offerNumber: input.offerNumber,
+    debtorID: input.customerId,
+    quickCustomerName: input.quickCustomerName,
+    quickCustomerEmail: input.quickCustomerEmail,
+    quickCustomerPhone: input.quickCustomerPhone,
+    associatedPersonID: input.contactPersonId,
+    responsibleAtCustomer: input.responsibleAtCustomer,
+    customerAddress: input.customerAddress,
+    customerZipCodeID: input.customerZipCodeId,
+    workAddress: input.workAddress,
+    workZipCodeID: input.workZipCodeId,
+    responsibleUserID: input.responsibleUserId,
+    sellerID: input.sellerId,
+    departmentID: input.departmentId,
+    carrierID: input.carrierId,
+    purposeID: input.purposeId,
+    startDate: dateTime(input.startDate),
+    endDate: dateTime(input.endDate),
+    validUntilDate: dateTime(input.validUntilDate),
+    followUpDate: dateTime(input.followUpDate),
+    offerInvoiceTypeID: input.offerInvoiceTypeId,
+    priceGroupID: input.priceGroupId,
+    profitGroupID: input.profitGroupId,
+    costCodeTemplateID: input.costCodeTemplateId,
+    paymentTermID: input.paymentTermId,
+    cashDiscountID: input.cashDiscountId,
+  });
+}
+
+const LINE_TYPES = { work: 1, item: 2, standard_item: 3, subcontract: 4, free_text: 5, header: 6, blank: 7, subtotal: 8 } as const;
+const CALCULATE_BY = ['price', 'profit', 'coverage'] as const;
+
+const offerLineFields = {
+  offerId: id('offer'),
+  lineType: z.enum(Object.keys(LINE_TYPES) as [keyof typeof LINE_TYPES, ...Array<keyof typeof LINE_TYPES>]).describe('The kind of line.'),
+  itemCode: shortText(100).optional(),
+  description: longText(1000).optional().describe('Line text, usually the item name.'),
+  longText: longText(8000).optional(),
+  positionNumber: shortText(50).optional().describe('Position in the offer, for example 1.2.3.'),
+  quantity: quantity.optional(),
+  unitId: intId.optional(),
+  grossPrice: money.optional().describe('List price per unit.'),
+  purchaseDiscountPercent: z.number().min(-1000).max(100).optional(),
+  salesPrice: money.optional().describe('Sales price per unit.'),
+  saleDiscountPercent: z.number().min(-1000).max(100).optional(),
+  vatTypeId: intId.optional(),
+  profitPercent: z.number().min(-1000).max(100000).optional().describe('Avance in percent (with calculateBy profit).'),
+  coveragePercent: z.number().min(-1000).max(100).optional().describe('Dækningsgrad in percent (with calculateBy coverage).'),
+  calculateBy: z.enum(CALCULATE_BY).optional(),
+  hourRate: money.optional().describe('Hour price on a work line.'),
+  socialFee: money.optional(),
+  ean: shortText(20).optional(),
+  catalogId: z.number().int().positive().optional(),
+  catalogItemGroupId: z.number().int().positive().optional(),
+  employeeCategoryId: intId.optional(),
+  costCodeId: intId.optional(),
+  sumCostCodeId: intId.optional(),
+  parentId: intId.optional().describe('The header or calculation line above it.'),
+  isFixedAmount: z.boolean().optional(),
+  insertAtTop: z.boolean().optional(),
+};
+const offerLineRow = z.strictObject(offerLineFields);
+const offerLineUpdateRow = z.strictObject({ lineId: id('offer line'), ...offerLineFields });
+type OfferLineRow = z.infer<typeof offerLineRow>;
+
+/** E-Komplet's own numbers for calculateBy (price, profit, coverage); its enum has more values for its editor. */
+const CALCULATE_BY_VALUE = { price: 0, profit: 1, coverage: 2 } as const;
+
+function offerLineBody(row: OfferLineRow, lineId?: number) {
+  return compact({
+    id: lineId,
+    offerID: row.offerId,
+    offerItemStateID: LINE_TYPES[row.lineType],
+    itemCode: row.itemCode,
+    description: row.description,
+    longText: row.longText,
+    positionNumber: row.positionNumber,
+    unitCount: row.quantity,
+    unitID: row.unitId,
+    grossPrice: row.grossPrice,
+    purchaseDiscountPercent: row.purchaseDiscountPercent,
+    salesPrice: row.salesPrice,
+    saleDiscountPercent: row.saleDiscountPercent,
+    vatTypeID: row.vatTypeId,
+    profit: row.profitPercent,
+    coverage: row.coveragePercent,
+    calculateBy: row.calculateBy === undefined ? undefined : CALCULATE_BY_VALUE[row.calculateBy],
+    fitterRate: row.hourRate,
+    socialFee: row.socialFee,
+    ean: row.ean,
+    catalogID: row.catalogId,
+    catalogItemGroupID: row.catalogItemGroupId,
+    fitterCategoryID: row.employeeCategoryId,
+    costCodeID: row.costCodeId,
+    sumCostCodeID: row.sumCostCodeId,
+    parentID: row.parentId,
+    isFixedAmount: row.isFixedAmount,
+    insertAtTop: row.insertAtTop,
+  });
+}
+
+const invoiceLineFields = {
+  invoiceId: id('invoice').describe('A draft invoice (fakturagrundlag).'),
+  name: shortText(500).describe('Line text.'),
+  quantity: quantity.describe('Number of units.'),
+  salesPrice: money.describe('Sales price per unit.'),
+  saleDiscount: money.optional(),
+  cost: money.optional().describe('Cost price per unit.'),
+  unitId: intId.optional(),
+  itemNumber: shortText(100).optional(),
+  ean: shortText(20).optional(),
+  vatTypeId: intId.optional(),
+  financialAccountId: intId.optional(),
+  ordering: z.number().int().min(0).max(100_000).optional(),
+  orderDate: dateSchema.optional(),
+};
+const invoiceLineRow = z.strictObject(invoiceLineFields);
+const invoiceLineUpdateRow = z.strictObject({ lineId: id('invoice line'), ...invoiceLineFields });
+type InvoiceLineRow = z.infer<typeof invoiceLineRow>;
+
+function invoiceLineBody(row: InvoiceLineRow, lineId?: number) {
+  return compact({
+    itemID: lineId,
+    invoiceId: row.invoiceId,
+    name: row.name,
+    unitCount: row.quantity,
+    salePrice: row.salesPrice,
+    saleDiscount: row.saleDiscount,
+    cost: row.cost,
+    unitId: row.unitId,
+    itemNumber: row.itemNumber,
+    ean: row.ean,
+    vatTypeId: row.vatTypeId,
+    financialAccountId: row.financialAccountId,
+    ordering: row.ordering,
+    orderDate: dateTime(row.orderDate),
+  });
+}
+
+/** Lines of a draft invoice may only be added or changed while it is a draft: read just before the write. */
+async function assertDraftInvoice(client: UpstreamClient, invoiceId: number): Promise<void> {
+  const rows = rowsOf(readAnswer(await client.get(`${P}/invoices/${seg(invoiceId, 'invoiceId')}`)));
+  const invoice = rows.find(row => row.id === invoiceId);
+  if (!invoice || invoice.isDraft !== true) {
+    throw new BatchRowNotSentError('Not sent: the invoice is not a draft (fakturagrundlag) on this site; a booked or sent invoice is not changed.');
+  }
+}
+
+const projectItemRow = z.strictObject({
+  description: shortText(500),
+  itemNumber: shortText(100).optional(),
+  quantity: quantity,
+  price: money.optional().describe('Price per unit.'),
+  unitId: intId.optional(),
+});
+
+const dimensionFields = {
+  name: shortText(200).optional(),
+  address: shortText(200).optional(),
+  zip: shortText(20).optional(),
+  city: shortText(100).optional(),
+  phone: shortText(50).optional(),
+  cvr: z.string().regex(/^\d{8}$/).optional(),
+  externalName: shortText(200).optional(),
+  country: shortText(100).optional(),
+};
+const DIMENSIONS = { department: 'dimensiondepartments', carrier: 'dimensioncarriers', purpose: 'dimensionpurposes' } as const;
+
+const FILE_LIMIT_BYTES = 10 * 1024 * 1024;
+
+export const EKOMPLET_TOOLS: ToolDefinition[] = [
+  /* ================================================================ site */
+  t('get_site_info', 'Get Site Info', {
+    description:
+      "The company on this E-Komplet site: name, CVR, address and contact details. Also a quick check that the key and site name work. The logo is left out.",
+    inputShape: {},
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/sitemetadata`)],
+    functions: [],
+    handler: async client => {
+      const answer = asObject(readAnswer(await client.get(`${P}/sitemetadata`)));
+      const data = asObject(answer.data);
+      const { logo: _logo, ...rest } = data;
+      return Object.keys(data).length ? rest : answer;
+    },
+  }),
+  t('list_setup', 'List Setup', {
+    description:
+      'Read one of the site\'s setup lists, or one entry by id: project groups, price groups, profit groups (avancegrupper), employee categories (montørkategorier), cost codes (arter), cost code templates, sum cost codes (sumarter), departments, carriers (bærere), purposes (formål), financial years, calendar categories, worksheet status templates, roles, or the kinds of deleted records. Use it to find the ids other tools ask for.',
+    inputShape: {
+      kind: z.enum(SETUP_KINDS).describe('Which list.'),
+      id: intId.optional().describe('One entry by id (not for calendar_categories, worksheet_status_templates, roles, deleted_entity_types).'),
+      search: shortText(200).optional().describe('Free text, for the lists that take it.'),
+      isActive: z.boolean().optional().describe('Departments, carriers and purposes: only active or inactive ones.'),
+      ...pageShape,
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: Object.values(SETUP).flatMap(entry =>
+      entry.byId ? [read(entry.path), read(`${entry.path}/{id}`)] : [read(entry.path)],
+    ),
+    functions: [],
+    handler: async (client, input) => {
+      const entry = SETUP[input.kind] as (typeof SETUP)[string];
+      if (input.id !== undefined) {
+        if (!entry.byId) throw new Error('That list cannot be read by id; leave id out.');
+        return readAnswer(await client.get(`${entry.path}/${seg(input.id, 'id')}`));
+      }
+      const query = entry.paged
+        ? { page: input.page ?? 1, pagesize: input.pageSize ?? 100, search: input.search, isActive: input.isActive }
+        : {};
+      return readAnswer(await client.get(entry.path, query));
+    },
+  }),
+  t('get_user_roles', 'Get User Roles', {
+    description: "The roles one E-Komplet user has. The user id is the GUID E-Komplet gives users (for example an employee's userID).",
+    inputShape: { userId: guidSchema },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/roles/user/{userId}`)],
+    functions: [],
+    handler: async (client, input) => readAnswer(await client.get(`${P}/roles/user/${seg(input.userId, 'userId')}`)),
+  }),
+
+  /* ================================================================ projects */
+  t('list_projects', 'List Projects', {
+    description:
+      'Projects (sager), all kinds, closed and work in progress included, one page at a time. Filter on one field, for example {field: "ProjectReference", value: "2314"} or {field: "CustomerName", operator: "Contains", value: "Jensen"}. fromDate and toDate filter on the start date.',
+    inputShape: {
+      ...periodShape,
+      filter,
+      includeNotes: z.boolean().optional(),
+      includeHours: z.boolean().optional().describe('Include the hours registered on each project.'),
+      ...pageShape,
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/projects`)],
+    functions: [],
+    handler: async (client, input) =>
+      readAnswer(
+        await client.get(`${P}/projects`, {
+          ...listQuery(input),
+          includeNotes: input.includeNotes,
+          includeFitterHours: input.includeHours,
+        }),
+      ),
+  }),
+  t('get_project', 'Get Project', {
+    description:
+      'One project by id, with its budget, expected values, cost codes, address, contact and the ids of its worksheets, invoices, purchase invoices and quality forms. Or by project number (reference), which gives the key dates (first and last order, hour registration and invoice).',
+    inputShape: {
+      projectId: intId.optional().describe("The project's id."),
+      reference: shortText(50).optional().describe('The project number, instead of the id.'),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/projects/id/{projectId}`), read(`${P}/projects/ref/{reference}`)],
+    functions: [],
+    handler: async (client, input) => {
+      if ((input.projectId === undefined) === (input.reference === undefined)) {
+        throw new Error('Give either projectId or reference.');
+      }
+      return input.projectId !== undefined
+        ? readAnswer(await client.get(`${P}/projects/id/${seg(input.projectId, 'projectId')}`))
+        : readAnswer(await client.get(`${P}/projects/ref/${seg(input.reference, 'reference')}`));
+    },
+  }),
+  t('get_project_notes', 'Get Project Notes', {
+    description: "A project's notes, with who wrote them and whether employees can see them.",
+    inputShape: { projectId: id('project') },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/projects/{projectId}/notes`)],
+    functions: [],
+    handler: async (client, input) => readAnswer(await client.get(`${P}/projects/${seg(input.projectId, 'projectId')}/notes`)),
+  }),
+  t('get_project_budget', 'Get Project Budget', {
+    description:
+      "A project's budget (cost and sales, salary and sales budget lines) and its latest expected values (forventede værdier), optionally with the history of the expected values.",
+    inputShape: {
+      projectId: id('project'),
+      includeHistory: z.boolean().optional().describe('Also the history of the expected values. A failed history read is reported in the result.'),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [
+      read(`${P}/projects/budgets/{projectId}`),
+      read(`${P}/projects/expectedvalues/latest/{projectId}`),
+      read(`${P}/projects/expectedvalues/history/{projectId}`),
+    ],
+    functions: [],
+    handler: async (client, input) => {
+      const projectId = seg(input.projectId, 'projectId');
+      const budget = readAnswer(await client.get(`${P}/projects/budgets/${projectId}`));
+      const latest = await client
+        .get(`${P}/projects/expectedvalues/latest/${projectId}`)
+        .then(readAnswer, (error: unknown) => ({ error: nestedFailureText(error) }));
+      if (!input.includeHistory) return { budget, expectedValues: latest };
+      const history = await client
+        .get(`${P}/projects/expectedvalues/history/${projectId}`)
+        .then(readAnswer, (error: unknown) => ({ error: nestedFailureText(error) }));
+      return { budget, expectedValues: latest, expectedValuesHistory: history };
+    },
+  }),
+  t('get_project_economy', 'Get Project Economy', {
+    description:
+      "One project's economy in a fixed form: budget hours against registered hours (and how many are not billed yet), expected turnover, purchases and labour, cost and sales budget, coverage (dækningsgrad), and how many invoices, purchase invoices and worksheets it has. For questions like \"has the project used more hours than calculated?\".",
+    inputShape: { projectId: id('project') },
+    outputShape: projectEconomyShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [search(`${P}/projects/search`)],
+    functions: [],
+    handler: async (client, input) => projectEconomy(client, input),
+  }),
+  t('get_project_documentation', 'Get Project Documentation', {
+    description: `The project's documentation as one file (base64), as E-Komplet gives it. At most ${FILE_LIMIT_BYTES / 1024 / 1024} MB.`,
+    inputShape: { projectId: id('project') },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/projects/{projectId}/documentation`)],
+    functions: [],
+    handler: async (client, input) => client.getBinary(`${P}/projects/${seg(input.projectId, 'projectId')}/documentation`),
+  }),
+  t('list_deleted', 'List Deleted Records', {
+    description: 'Projects or hour registrations deleted in E-Komplet in a period: for keeping a report or another system in step.',
+    inputShape: {
+      kind: z.enum(['projects', 'hours']),
+      fromDate: dateSchema.optional(),
+      toDate: dateSchema.optional(),
+      ...pageShape,
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/deletedentities/projects`), read(`${P}/deletedentities/fitterhours`)],
+    functions: [],
+    handler: async (client, input) =>
+      readAnswer(
+        await client.get(`${P}/deletedentities/${input.kind === 'projects' ? 'projects' : 'fitterhours'}`, listQuery(input, 'pageSize')),
+      ),
+  }),
+
+  /* ================================================================ worksheets and calendar */
+  t('list_worksheets', 'List Worksheets', {
+    description:
+      'Worksheets (arbejdssedler: the jobs and service visits on projects), one page at a time, with status, employee, work address and contact. Filter on one field, for example {field: "FitterID", value: "12"}.',
+    inputShape: { ...periodShape, filter, ...pageShape },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/worksheets`)],
+    functions: [],
+    handler: async (client, input) => readAnswer(await client.get(`${P}/worksheets`, listQuery(input))),
+  }),
+  t('get_worksheet', 'Get Worksheet', {
+    description: 'One worksheet, optionally with its secondary statuses (the yes/no marks the site has set up).',
+    inputShape: {
+      worksheetId: id('worksheet'),
+      includeStatuses: z.boolean().optional().describe('Also the secondary statuses. A failed read is reported in the result.'),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/worksheets/{worksheetId}`), read(`${P}/worksheets/{worksheetId}/secondarystatuses`)],
+    functions: [],
+    handler: async (client, input) => {
+      const path = `${P}/worksheets/${seg(input.worksheetId, 'worksheetId')}`;
+      const worksheet = readAnswer(await client.get(path));
+      if (!input.includeStatuses) return worksheet;
+      const statuses = await client
+        .get(`${path}/secondarystatuses`)
+        .then(readAnswer, (error: unknown) => ({ error: nestedFailureText(error) }));
+      return { worksheet, secondaryStatuses: statuses };
+    },
+  }),
+  t('list_my_worksheets', 'List My Worksheets', {
+    description:
+      "The person's own worksheets: those where they are the employee, in a period (default this year). Found by the person's email on their employee in E-Komplet.",
+    inputShape: { fromDate: dateSchema.optional(), toDate: dateSchema.optional(), ...pageShape },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/fitters`), read(`${P}/worksheets`)],
+    functions: [],
+    handler: async (client, input) => {
+      const fitterId = await myFitterId(client);
+      return readAnswer(
+        await client.get(`${P}/worksheets`, listQuery({ ...input, filter: { field: 'FitterID', operator: 'Equals', value: String(fitterId) } })),
+      );
+    },
+  }),
+  t('list_calendar_events', 'List Calendar Events', {
+    description: 'Calendar events (planned visits and appointments) in a period, one page at a time, or one event by id.',
+    inputShape: { eventId: intId.optional(), ...periodShape, ...pageShape },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/calendarevents`), read(`${P}/calendarevents/{eventId}`)],
+    functions: [],
+    handler: async (client, input) =>
+      input.eventId !== undefined
+        ? readAnswer(await client.get(`${P}/calendarevents/${seg(input.eventId, 'eventId')}`))
+        : readAnswer(await client.get(`${P}/calendarevents`, listQuery(input))),
+  }),
+
+  /* ================================================================ hours */
+  t('list_hours', 'List Hours', {
+    description:
+      'Hour registrations in a period (default this year), one page at a time: employee, project, category, hours, approval, cost codes and costs. With includeTotals E-Komplet adds its own totals.',
+    inputShape: {
+      ...periodShape,
+      includeTotals: z.boolean().optional(),
+      ...pageShape,
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/paginatedfitterhours`)],
+    functions: [],
+    handler: async (client, input) =>
+      readAnswer(
+        await client.get(`${P}/paginatedfitterhours`, {
+          ...listQuery(input, 'pageSize'),
+          getAggregates: input.includeTotals ? 'true' : undefined,
+        }),
+      ),
+  }),
+  t('get_hours', 'Get Hours', {
+    description: 'Hour registrations by id (up to 200), or by free text in a period.',
+    inputShape: {
+      hourIds: z.array(intId).min(1).max(200).optional(),
+      search: shortText(200).optional(),
+      ...periodShape,
+      ...pageShape,
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [search(`${P}/fitterhours/query`)],
+    functions: [],
+    handler: async (client, input) =>
+      readAnswer(
+        await client.search(`${P}/fitterhours/query`, undefined, {
+          ...listQuery({ ...input, filter: undefined }, 'pageSize'),
+          id: input.hourIds?.join(','),
+        }),
+      ),
+  }),
+  t('summarize_hours', 'Summarize Hours', {
+    description:
+      'Hours in a period added up per employee or per project, largest first, with how many are not approved yet. Optionally for one employee or one project. Reads up to 20,000 registrations.',
+    inputShape: {
+      fromDate: dateSchema,
+      toDate: dateSchema,
+      groupBy: z.enum(['employee', 'project']),
+      employeeId: intId.optional(),
+      projectId: intId.optional(),
+    },
+    outputShape: hoursSummaryShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/paginatedfitterhours`)],
+    functions: [],
+    handler: async (client, input) => hoursSummary(client, input),
+  }),
+  t('find_missing_hours', 'Find Missing Hours', {
+    description:
+      'Employees in planning (or in the week overview) who registered fewer hours than a minimum in a period, fewest first: for "who has not handed in their hours for week 48?".',
+    inputShape: {
+      fromDate: dateSchema,
+      toDate: dateSchema,
+      minimumHours: z.number().min(0.25).max(400).describe('For example 37 for a full week.'),
+    },
+    outputShape: missingHoursShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/fitters`), read(`${P}/paginatedfitterhours`)],
+    functions: [],
+    handler: async (client, input) => missingHours(client, input),
+  }),
+  t('list_my_hours', 'List My Hours', {
+    description: "The person's own hour registrations in a period, added up per project. Found by the person's email on their employee.",
+    inputShape: { fromDate: dateSchema, toDate: dateSchema },
+    outputShape: hoursSummaryShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/fitters`), read(`${P}/paginatedfitterhours`)],
+    functions: [],
+    handler: async (client, input) => {
+      const employeeId = await myFitterId(client);
+      return hoursSummary(client, { ...input, groupBy: 'project', employeeId });
+    },
+  }),
+
+  /* ================================================================ employees */
+  t('list_employees', 'List Employees', {
+    description: 'Employees (montører and others) with number, contact, position, start and end date, and whether they are in planning; or one by id.',
+    inputShape: { employeeId: intId.optional() },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/fitters`), read(`${P}/fitters/{employeeId}`)],
+    functions: [],
+    handler: async (client, input) =>
+      input.employeeId !== undefined
+        ? readAnswer(await client.get(`${P}/fitters/${seg(input.employeeId, 'employeeId')}`))
+        : readAnswer(await client.get(`${P}/fitters`)),
+  }),
+
+  /* ================================================================ customers, suppliers, contacts */
+  t('list_customers', 'List Customers', {
+    description: 'Customers (debitorer), one page at a time; or one by id or by customer number.',
+    inputShape: {
+      customerId: intId.optional(),
+      customerNumber: z.number().int().positive().max(2_147_483_647).optional().describe('The debitor number, instead of the id.'),
+      updatedAfter: dateTimeSchema.optional(),
+      ...pageShape,
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/debtors`), read(`${P}/debtors/{customerId}`), read(`${P}/debtors/ref/{customerNumber}`)],
+    functions: [],
+    handler: async (client, input) => {
+      if (input.customerId !== undefined) return readAnswer(await client.get(`${P}/debtors/${seg(input.customerId, 'customerId')}`));
+      if (input.customerNumber !== undefined) {
+        return readAnswer(await client.get(`${P}/debtors/ref/${seg(input.customerNumber, 'customerNumber')}`));
+      }
+      return readAnswer(await client.get(`${P}/debtors`, { page: input.page ?? 1, pagesize: input.pageSize ?? 100, updatedAfter: input.updatedAfter }));
+    },
+  }),
+  t('list_suppliers', 'List Suppliers', {
+    description: 'Suppliers (kreditorer, also wholesalers and subcontractors), one page at a time with free text; or one by id.',
+    inputShape: {
+      supplierId: intId.optional(),
+      search: shortText(200).optional(),
+      updatedAfter: dateTimeSchema.optional(),
+      ...pageShape,
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/creditors`), read(`${P}/creditors/{supplierId}`)],
+    functions: [],
+    handler: async (client, input) =>
+      input.supplierId !== undefined
+        ? readAnswer(await client.get(`${P}/creditors/${seg(input.supplierId, 'supplierId')}`))
+        : readAnswer(
+            await client.get(`${P}/creditors`, {
+              page: input.page ?? 1,
+              pagesize: input.pageSize ?? 100,
+              search: input.search,
+              updatedAfter: input.updatedAfter,
+            }),
+          ),
+  }),
+  t('list_contacts', 'List Contacts', {
+    description: 'Contact people: of a customer, a project or a worksheet, one by id, or all.',
+    inputShape: {
+      customerId: intId.optional(),
+      projectId: intId.optional(),
+      worksheetId: intId.optional(),
+      contactId: intId.optional(),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [
+      read(`${P}/associatedpeople`),
+      read(`${P}/associatedpeople/{contactId}`),
+      read(`${P}/associatedpeople/debtor/{customerId}`),
+      read(`${P}/associatedpeople/project/{projectId}`),
+      read(`${P}/associatedpeople/worksheet/{worksheetId}`),
+    ],
+    functions: [],
+    handler: async (client, input) => readAnswer(await client.get(byOne('associatedpeople', input))),
+  }),
+  t('list_addresses', 'List Addresses', {
+    description: 'Addresses: of a customer, a supplier, a project or a worksheet, one by id, or all.',
+    inputShape: {
+      customerId: intId.optional(),
+      supplierId: intId.optional(),
+      projectId: intId.optional(),
+      worksheetId: intId.optional(),
+      addressId: intId.optional(),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [
+      read(`${P}/associatedaddresses`),
+      read(`${P}/associatedaddresses/{addressId}`),
+      read(`${P}/associatedaddresses/debtor/{customerId}`),
+      read(`${P}/associatedaddresses/wholesaler/{supplierId}`),
+      read(`${P}/associatedaddresses/project/{projectId}`),
+      read(`${P}/associatedaddresses/worksheet/{worksheetId}`),
+    ],
+    functions: [],
+    handler: async (client, input) => readAnswer(await client.get(byOne('associatedaddresses', input))),
+  }),
+
+  /* ================================================================ sales invoices */
+  t('list_invoices', 'List Invoices', {
+    description:
+      'Sales invoices, credit notes, on-account (aconto) and final invoices, drafts (fakturagrundlag) included, one page at a time: amounts, due date, payment status (Ikke betalt, Delvist betalt, Betalt), overdue, reminders and the project. Filter on one field, for example {field: "Status", value: "Ikke betalt"} or {field: "ProjectReference", value: "2314"}.',
+    inputShape: { ...periodShape, filter, ...pageShape },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/invoices`)],
+    functions: [],
+    handler: async (client, input) => readAnswer(await client.get(`${P}/invoices`, listQuery(input))),
+  }),
+  t('get_invoice', 'Get Invoice', {
+    description: 'One sales invoice by id, optionally with its lines.',
+    inputShape: {
+      invoiceId: id('invoice'),
+      includeLines: z.boolean().optional().describe('Also the lines. A failed read of the lines is reported in the result.'),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/invoices/{invoiceId}`), read(`${P}/invoicelines/invoiceIDs/{invoiceId}`)],
+    functions: [],
+    handler: async (client, input) => {
+      const invoice = readAnswer(await client.get(`${P}/invoices/${seg(input.invoiceId, 'invoiceId')}`));
+      if (!input.includeLines) return invoice;
+      const lines = await client
+        .get(`${P}/invoicelines/invoiceIDs/${seg(input.invoiceId, 'invoiceId')}`, { page: 1, pagesize: 1000 })
+        .then(readAnswer, (error: unknown) => ({ error: nestedFailureText(error) }));
+      return { invoice, lines };
+    },
+  }),
+  t('list_invoice_lines', 'List Invoice Lines', {
+    description: 'Sales invoice lines: of some invoices, in a period, or one line by id. Each line has item, quantity, price, discount, margin and cost codes.',
+    inputShape: {
+      invoiceIds: z.array(intId).min(1).max(100).optional(),
+      lineId: intId.optional(),
+      ...periodShape,
+      ...pageShape,
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/invoicelines`), read(`${P}/invoicelines/{lineId}`), read(`${P}/invoicelines/invoiceIDs/{invoiceIds}`)],
+    functions: [],
+    handler: async (client, input) => {
+      if (input.lineId !== undefined) return readAnswer(await client.get(`${P}/invoicelines/${seg(input.lineId, 'lineId')}`));
+      if (input.invoiceIds) {
+        return readAnswer(await client.get(`${P}/invoicelines/invoiceIDs/${seg(input.invoiceIds.join(','), 'invoiceIds')}`, listQuery(input)));
+      }
+      return readAnswer(await client.get(`${P}/invoicelines`, listQuery(input)));
+    },
+  }),
+
+  /* ================================================================ offers */
+  t('list_offers', 'List Offers', {
+    description:
+      'Offers (tilbud), one page at a time, optionally with E-Komplet\'s totals. Filter on one field, for example {field: "FollowUpDate", operator: "LessThan", value: "2026-12-01"} or {field: "CustomerName", operator: "Contains", value: "Jensen"}.',
+    inputShape: { ...periodShape, filter, includeTotals: z.boolean().optional(), ...pageShape },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/offers`)],
+    functions: [],
+    handler: async (client, input) =>
+      readAnswer(await client.get(`${P}/offers`, { ...listQuery(input), includeAggregates: input.includeTotals })),
+  }),
+  t('get_offer', 'Get Offer', {
+    description: 'One offer by id, optionally with its lines and texts.',
+    inputShape: {
+      offerId: id('offer'),
+      includeLines: z.boolean().optional().describe('Also the lines. A failed read is reported in the result.'),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/offers/{offerId}`), read(`${P}/offers/lines`)],
+    functions: [],
+    handler: async (client, input) => {
+      const offer = readAnswer(await client.get(`${P}/offers/${seg(input.offerId, 'offerId')}`));
+      if (!input.includeLines) return offer;
+      const lines = await client
+        .get(`${P}/offers/lines`, { offerID: input.offerId, page: 1, pagesize: 1000 })
+        .then(readAnswer, (error: unknown) => ({ error: nestedFailureText(error) }));
+      return { offer, lines };
+    },
+  }),
+  t('get_offer_pdf', 'Get Offer PDF', {
+    description: 'The offer as the PDF E-Komplet makes of it (base64).',
+    inputShape: { offerId: id('offer') },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/offers/GetPDFAsBase64ByOfferID`)],
+    functions: [],
+    handler: async (client, input) => readAnswer(await client.get(`${P}/offers/GetPDFAsBase64ByOfferID`, { offerID: input.offerId })),
+  }),
+  t('list_offer_lines', 'List Offer Lines', {
+    description: 'Offer lines: of one offer, in a period, filtered on one field, or one line by id.',
+    inputShape: { offerId: intId.optional(), lineId: intId.optional(), ...periodShape, filter, includeTotals: z.boolean().optional(), ...pageShape },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/offers/lines`), read(`${P}/offers/lines/{lineId}`)],
+    functions: [],
+    handler: async (client, input) =>
+      input.lineId !== undefined
+        ? readAnswer(await client.get(`${P}/offers/lines/${seg(input.lineId, 'lineId')}`))
+        : readAnswer(
+            await client.get(`${P}/offers/lines`, { ...listQuery(input), offerID: input.offerId, includeAggregates: input.includeTotals }),
+          ),
+  }),
+  t('list_offer_states', 'List Offer States', {
+    description: 'The status history of offers (sent, accepted, rejected and the like): of one offer, in a period, or filtered on one field.',
+    inputShape: { offerId: intId.optional(), ...periodShape, filter, ...pageShape },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/offers/states`)],
+    functions: [],
+    handler: async (client, input) => readAnswer(await client.get(`${P}/offers/states`, { ...listQuery(input), offerID: input.offerId })),
+  }),
+  t('list_offer_texts', 'List Offer Texts', {
+    description: 'The title, description and note of offers: of one offer, in a period, or filtered on one field.',
+    inputShape: { offerId: intId.optional(), ...periodShape, filter, ...pageShape },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/offers/texts`)],
+    functions: [],
+    handler: async (client, input) => readAnswer(await client.get(`${P}/offers/texts`, { ...listQuery(input), offerID: input.offerId })),
+  }),
+
+  /* ================================================================ purchase invoices */
+  t('list_purchase_invoices', 'List Purchase Invoices', {
+    description:
+      'Purchase invoices (købsfakturaer from wholesalers and subcontractors), one page at a time; or one by id. Filter on one field, for example {field: "ProjectID", operator: "IsNull"} for those without a project.',
+    inputShape: { purchaseInvoiceId: intId.optional(), ...periodShape, filter, ...pageShape },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/purchaseorders`), read(`${P}/purchaseorders/{purchaseInvoiceId}`)],
+    functions: [],
+    handler: async (client, input) =>
+      input.purchaseInvoiceId !== undefined
+        ? readAnswer(await client.get(`${P}/purchaseorders/${seg(input.purchaseInvoiceId, 'purchaseInvoiceId')}`))
+        : readAnswer(await client.get(`${P}/purchaseorders`, listQuery(input))),
+  }),
+  t('list_purchase_invoice_lines', 'List Purchase Invoice Lines', {
+    description: 'Purchase invoice lines (the items bought, with prices and projects), one page at a time, filtered on one field.',
+    inputShape: { ...periodShape, filter, ...pageShape },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/purchaseinvoicelines`)],
+    functions: [],
+    handler: async (client, input) => readAnswer(await client.get(`${P}/purchaseinvoicelines`, listQuery(input))),
+  }),
+
+  /* ================================================================ finance */
+  t('list_accounts', 'List Accounts', {
+    description: 'The chart of accounts (finanskonti) with balances on a date, optionally with sub-accounts; or one account by id. Read only: the chart of accounts is never changed here.',
+    inputShape: {
+      accountId: intId.optional(),
+      date: dateSchema.optional().describe('Balances on this date.'),
+      includeSubAccounts: z.boolean().optional(),
+      updatedAfter: dateTimeSchema.optional(),
+      ...pageShape,
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/financialaccounts`), read(`${P}/financialaccounts/{accountId}`)],
+    functions: [],
+    handler: async (client, input) =>
+      input.accountId !== undefined
+        ? readAnswer(await client.get(`${P}/financialaccounts/${seg(input.accountId, 'accountId')}`))
+        : readAnswer(
+            await client.get(`${P}/financialaccounts`, {
+              page: input.page ?? 1,
+              pagesize: input.pageSize ?? 100,
+              date: input.date,
+              includeSubAccounts: input.includeSubAccounts === undefined ? undefined : String(input.includeSubAccounts),
+              updatedAfter: input.updatedAfter,
+            }),
+          ),
+  }),
+  t('list_ledger_entries', 'List Ledger Entries', {
+    description:
+      'Ledger entries (finansposteringer) in a period, one page at a time. Optionally added up to the collective account (samlekonto), and optionally with the year-end entries. Filter on one field, for example {field: "AccountNumber", value: "1010"}.',
+    inputShape: {
+      ...periodShape,
+      filter,
+      byCollectiveAccount: z.boolean().optional(),
+      includeYearEnd: z.boolean().optional(),
+      ...pageShape,
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [
+      read(`${P}/financialposts`),
+      read(`${P}/financialposts/parentaccount`),
+      read(`${P}/financialposts/endofyear`),
+      read(`${P}/financialposts/parentaccount/endofyear`),
+    ],
+    functions: [],
+    handler: async (client, input) => {
+      const path = `${P}/financialposts${input.byCollectiveAccount ? '/parentaccount' : ''}${input.includeYearEnd ? '/endofyear' : ''}`;
+      return readAnswer(await client.get(path, listQuery(input)));
+    },
+  }),
+  t('list_budgets', 'List Budgets', {
+    description: 'The financial budgets (per account and period, with department, carrier and purpose), one page at a time; or one by id.',
+    inputShape: { budgetId: intId.optional(), ...periodShape, filter, ...pageShape },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/budgets`), read(`${P}/budgets/{budgetId}`)],
+    functions: [],
+    handler: async (client, input) =>
+      input.budgetId !== undefined
+        ? readAnswer(await client.get(`${P}/budgets/${seg(input.budgetId, 'budgetId')}`))
+        : readAnswer(await client.get(`${P}/budgets`, listQuery(input))),
+  }),
+  t('list_subscriptions', 'List Subscriptions', {
+    description: 'Subscriptions (abonnementer: service agreements invoiced on a schedule), optionally for one customer; or one by id.',
+    inputShape: {
+      subscriptionId: z.string().uuid().optional(),
+      customerId: intId.optional(),
+      search: shortText(200).optional(),
+      ...pageShape,
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/subscriptions`), read(`${P}/subscriptions/{subscriptionId}`)],
+    functions: [],
+    handler: async (client, input) =>
+      input.subscriptionId !== undefined
+        ? readAnswer(await client.get(`${P}/subscriptions/${seg(input.subscriptionId, 'subscriptionId')}`))
+        : readAnswer(
+            await client.get(`${P}/subscriptions`, {
+              page: input.page ?? 1,
+              pagesize: input.pageSize ?? 100,
+              customerID: input.customerId,
+              search: input.search,
+            }),
+          ),
+  }),
+
+  /* ================================================================ catalog */
+  t('list_catalogs', 'List Catalogs', {
+    description: "The wholesalers' item catalogs on the site.",
+    inputShape: { ...periodShape, ...pageShape },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/catalogs`)],
+    functions: [],
+    handler: async (client, input) => readAnswer(await client.get(`${P}/catalogs`, listQuery(input))),
+  }),
+  t('find_items', 'Find Items', {
+    description: 'Find catalog items by exact EAN numbers and/or item numbers, with catalog and price.',
+    inputShape: {
+      eans: z.array(z.string().regex(/^\d{8,14}$/)).max(200).optional(),
+      itemNumbers: z.array(shortText(100)).max(200).optional(),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [search(`${P}/items/search`)],
+    functions: [],
+    handler: async (client, input) => {
+      if (!input.eans?.length && !input.itemNumbers?.length) throw new Error('Give at least one EAN or item number.');
+      return readAnswer(await client.search(`${P}/items/search`, compact({ eans: input.eans, itemNumbers: input.itemNumbers })));
+    },
+  }),
+  t('list_standard_lines', 'List Standard Lines', {
+    description: 'The standard lines (standardvarer) of the site, or those of one project group.',
+    inputShape: { projectGroupId: intId.optional() },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/standardlines`), read(`${P}/standardlines/projectgroup/{projectGroupId}`)],
+    functions: [],
+    handler: async (client, input) =>
+      input.projectGroupId !== undefined
+        ? readAnswer(await client.get(`${P}/standardlines/projectgroup/${seg(input.projectGroupId, 'projectGroupId')}`))
+        : readAnswer(await client.get(`${P}/standardlines`)),
+  }),
+
+  /* ================================================================ quality */
+  t('list_project_quality_forms', 'List Project Quality Forms', {
+    description: "A project's quality forms (KS-skemaer) with their answers, by project id or project number; or only their metadata, one page at a time.",
+    inputShape: {
+      projectId: intId.optional(),
+      projectNumber: z.number().int().positive().max(2_147_483_647).optional(),
+      metadataOnly: z.boolean().optional().describe('Only which forms there are (needs projectId).'),
+      ...pageShape,
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/QA/project/{projectId}`), read(`${P}/QA/project/ref/{projectNumber}`), read(`${P}/QA/metadata/{projectId}`)],
+    functions: [],
+    handler: async (client, input) => {
+      if (input.metadataOnly) {
+        if (input.projectId === undefined) throw new Error('metadataOnly needs projectId.');
+        return readAnswer(
+          await client.get(`${P}/QA/metadata/${seg(input.projectId, 'projectId')}`, { page: input.page ?? 1, pageSize: input.pageSize ?? 100 }),
+        );
+      }
+      if (input.projectId !== undefined) return readAnswer(await client.get(`${P}/QA/project/${seg(input.projectId, 'projectId')}`));
+      if (input.projectNumber !== undefined) {
+        return readAnswer(await client.get(`${P}/QA/project/ref/${seg(input.projectNumber, 'projectNumber')}`));
+      }
+      throw new Error('Give projectId or projectNumber.');
+    },
+  }),
+  t('get_quality_form', 'Get Quality Form', {
+    description: 'One quality form (KS-skema) with its answers, by its record id.',
+    inputShape: { recordId: id('quality form record') },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/QA/recordid/{recordId}`)],
+    functions: [],
+    handler: async (client, input) => readAnswer(await client.get(`${P}/QA/recordid/${seg(input.recordId, 'recordId')}`)),
+  }),
+  t('get_quality_report_pdf', 'Get Quality Report PDF', {
+    description: 'Quality reports as PDF (base64): one form by record id, or every form of a project by project number, for the handover.',
+    inputShape: { recordId: intId.optional(), projectNumber: shortText(50).optional() },
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/QA/pdf/{recordId}`), read(`${P}/QA/pdf/ref/{projectNumber}`)],
+    functions: [],
+    handler: async (client, input) => {
+      if ((input.recordId === undefined) === (input.projectNumber === undefined)) throw new Error('Give either recordId or projectNumber.');
+      return input.recordId !== undefined
+        ? readAnswer(await client.get(`${P}/QA/pdf/${seg(input.recordId, 'recordId')}`))
+        : readAnswer(await client.get(`${P}/QA/pdf/ref/${seg(input.projectNumber, 'projectNumber')}`));
+    },
+  }),
+
+  /* ================================================================ changes: projects */
+  t('create_project', 'Create Project', {
+    description: `Create a project (sag): customer, type, name, description, dates, group, manager, address, contact, and optionally its first worksheets. ${CHANGE_NOTE}`,
+    inputShape: {
+      projectType: z.enum(['mini', 'enterprise', 'service']).describe('Mini (småsag), enterprise (entreprise) or service.'),
+      customerId: id('customer'),
+      projectName: shortText(300).optional(),
+      projectDescription: longText(8000).optional(),
+      reference: shortText(50).optional().describe('Project number; leave out to let E-Komplet number it.'),
+      projectGroupId: intId.optional(),
+      managerId: guidSchema.optional().describe('The responsible user (sagsansvarlig).'),
+      teamLeaderId: guidSchema.optional(),
+      sellerId: intId.optional(),
+      priceGroupId: intId.optional(),
+      profitGroupId: intId.optional(),
+      departmentId: intId.optional(),
+      carrierId: intId.optional(),
+      purposeId: intId.optional(),
+      startDate: dateSchema.optional(),
+      endDate: dateSchema.optional(),
+      note: longText(4000).optional(),
+      requisitionNumber: shortText(100).optional(),
+      autoPostPurchaseInvoices: z.boolean().optional(),
+      contactPerson: contactSchema.optional(),
+      address: addressSchema.optional(),
+      worksheets: z
+        .array(
+          z.strictObject({
+            employeeId: intId.optional(),
+            description: longText(4000).optional(),
+            startDate: dateSchema.optional(),
+            start: dateTimeSchema.optional(),
+            end: dateTimeSchema.optional(),
+          }),
+        )
+        .max(50)
+        .optional(),
+    },
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/projects`)],
+    // Creating a project is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      writeAnswer(
+        await client.post(`${P}/projects`, [
+          compact({
+            projectType: input.projectType,
+            customerID: input.customerId,
+            projectName: input.projectName,
+            projectDescription: input.projectDescription,
+            reference: input.reference,
+            projectGroupID: input.projectGroupId,
+            managerID: input.managerId,
+            teamLeaderID: input.teamLeaderId,
+            sellerID: input.sellerId,
+            priceGroupID: input.priceGroupId,
+            profitGroupID: input.profitGroupId,
+            dimensionDepartmentID: input.departmentId,
+            dimensionCarrierID: input.carrierId,
+            dimensionPurposeID: input.purposeId,
+            startDate: dateTime(input.startDate),
+            endDate: dateTime(input.endDate),
+            note: input.note,
+            requisitionNumber: input.requisitionNumber,
+            autoPostPurchaseInvoices: input.autoPostPurchaseInvoices,
+            contactPerson: input.contactPerson,
+            address: input.address,
+            projectWorksheets: input.worksheets?.map(sheet =>
+              compact({
+                fitterID: sheet.employeeId,
+                description: sheet.description,
+                startDate: dateTime(sheet.startDate),
+                calendarEvent: sheet.start && sheet.end ? { start: dateTime(sheet.start), end: dateTime(sheet.end) } : undefined,
+              }),
+            ),
+          }),
+        ]),
+      ),
+  }),
+  t('update_project', 'Update Project', {
+    description: `Change fields on a project; only the fields given change. ${CHANGE_NOTE}`,
+    inputShape: {
+      projectId: id('project'),
+      projectName: shortText(300).optional(),
+      note: longText(4000).optional(),
+      startDate: dateSchema.optional(),
+      endDate: dateSchema.optional(),
+      requisitionNumber: z.string().max(100).optional(),
+      projectGroupId: intId.optional(),
+      managerId: guidSchema.optional(),
+      teamLeaderId: guidSchema.optional(),
+      sellerId: intId.optional(),
+      departmentId: intId.optional(),
+      carrierId: intId.optional(),
+      purposeId: intId.optional(),
+      autoPostPurchaseInvoices: z.boolean().optional(),
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('PATCH', `${P}/projects/{projectId}`)],
+    // Changing a project is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => {
+      const patch = compact({
+        projectName: input.projectName,
+        note: input.note,
+        startDate: dateTime(input.startDate),
+        endDate: dateTime(input.endDate),
+        requisitionNumber: input.requisitionNumber,
+        projectGroupID: input.projectGroupId,
+        managerID: input.managerId,
+        teamLeaderID: input.teamLeaderId,
+        sellerID: input.sellerId,
+        dimensionDepartmentID: input.departmentId,
+        dimensionCarrierID: input.carrierId,
+        dimensionPurposeID: input.purposeId,
+        autoPostPurchaseInvoices: input.autoPostPurchaseInvoices,
+      });
+      if (Object.keys(patch).length === 0) throw new Error('Give at least one field to change.');
+      return writeAnswer(await client.patch(`${P}/projects/${seg(input.projectId, 'projectId')}`, patch));
+    },
+  }),
+  t('update_project_description', 'Update Project Description', {
+    description: `Replace a project's description. ${CHANGE_NOTE}`,
+    inputShape: { projectId: id('project'), description: longText(8000) },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('PATCH', `${P}/projects/{projectId}/description`)],
+    // Changing a description is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      writeAnswer(
+        await client.patch(`${P}/projects/${seg(input.projectId, 'projectId')}/description`, {
+          id: input.projectId,
+          description: input.description,
+        }),
+      ),
+  }),
+  t('add_project_items', 'Add Project Items', {
+    description: `Add item lines (materials) to a project, optionally tied to a purchase invoice. ${CHANGE_NOTE}`,
+    inputShape: {
+      projectId: id('project'),
+      purchaseInvoiceId: intId.optional(),
+      items: z.array(projectItemRow).min(1).max(200),
+    },
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/projects/{projectId}/items`)],
+    // Adding materials to a project is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      writeAnswer(
+        await client.post(`${P}/projects/${seg(input.projectId, 'projectId')}/items`, {
+          projectID: input.projectId,
+          purchaseOrderID: input.purchaseInvoiceId,
+          items: input.items.map(item =>
+            compact({ description: item.description, itemNumber: item.itemNumber, amount: item.quantity, price: item.price, unitID: item.unitId }),
+          ),
+        }),
+      ),
+  }),
+  t('upload_project_document', 'Upload Project Document', {
+    description: `Attach a file (photo, PDF) to a project's documentation, as base64, at most ${FILE_LIMIT_BYTES / 1024 / 1024} MB. ${CHANGE_NOTE}`,
+    inputShape: {
+      projectId: id('project'),
+      fileName: z.string().trim().min(1).max(200).regex(/\.[A-Za-z0-9]{1,8}$/).describe('With its extension, for example photo.jpg.'),
+      mimeType: z.string().regex(/^[a-z]+\/[A-Za-z0-9.+-]{1,100}$/).describe('For example image/jpeg or application/pdf.'),
+      fileBase64: z.string().min(4).max(Math.ceil((FILE_LIMIT_BYTES * 4) / 3) + 4).regex(/^[A-Za-z0-9+/]+={0,2}$/),
+      description: longText(1000).optional(),
+    },
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/projects/upload`)],
+    // Attaching a document is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      writeAnswer(
+        await client.post(
+          `${P}/projects/upload`,
+          [{ fileData: input.fileBase64, fileName: input.fileName, description: input.description, mimeType: input.mimeType }],
+          { projectId: input.projectId },
+        ),
+      ),
+  }),
+  t('add_project_budget', 'Add Project Budget', {
+    description: `Add budget to a project: cost (materials and two of hour rate, total hours and piece work; E-Komplet works out the third), sales (materials, salary, miscellaneous), and miscellaneous or supplier budget lines. ${CHANGE_NOTE}`,
+    inputShape: {
+      projectId: id('project'),
+      cost: z
+        .strictObject({
+          materials: money.optional(),
+          hourRate: money.optional(),
+          totalHours: z.number().min(0).max(1e7).optional(),
+          pieceWork: money.optional(),
+          additionalZones: money.optional(),
+          socialFeesPercent: z.number().min(0).max(1000).optional(),
+          projectPosts: money.optional(),
+        })
+        .optional(),
+      sales: z.strictObject({ materials: money.optional(), salaryTotal: money.optional(), miscellaneous: money.optional() }).optional(),
+      miscellaneous: z
+        .array(z.strictObject({ description: shortText(300), budget: money, supplierId: intId.optional(), note: longText(1000).optional() }))
+        .max(100)
+        .optional(),
+      suppliers: z
+        .array(z.strictObject({ description: shortText(300), budget: money, supplierId: intId, note: longText(1000).optional() }))
+        .max(100)
+        .optional(),
+    },
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/projects/budgets`)],
+    // Budgeting is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      writeAnswer(
+        await client.post(`${P}/projects/budgets`, [
+          compact({
+            projectID: input.projectId,
+            budgetCost: input.cost
+              ? compact({
+                  materials: input.cost.materials,
+                  hourlyRate: input.cost.hourRate,
+                  totalFitterHours: input.cost.totalHours,
+                  pieceWork: input.cost.pieceWork,
+                  additionalZones: input.cost.additionalZones,
+                  socialFeesPercent: input.cost.socialFeesPercent,
+                  projectPosts: input.cost.projectPosts,
+                })
+              : undefined,
+            budgetSalesRequest: input.sales ? compact({ ...input.sales }) : undefined,
+            budgetMisc: input.miscellaneous?.map(line => compact({ description: line.description, budget: line.budget, creditorID: line.supplierId, note: line.note })),
+            budgetCreditor: input.suppliers?.map(line => compact({ description: line.description, budget: line.budget, creditorID: line.supplierId, note: line.note })),
+          }),
+        ]),
+      ),
+  }),
+  t('update_project_budget', 'Update Project Budget', {
+    description: `Change a project's budget totals. E-Komplet writes every field it is sent, so read the budget first (ekomplet_get_project_budget) and send the fields you keep as well as those you change. ${CHANGE_NOTE}`,
+    inputShape: {
+      projectId: id('project'),
+      budgetId: z.number().int().positive().describe("The budget's id, from ekomplet_get_project_budget."),
+      materialCosts: money.optional(),
+      hourRate: money.optional(),
+      totalHours: z.number().min(0).max(1e7).optional(),
+      pieceWork: money.optional(),
+      totalAddZones: money.optional(),
+      socialFeesPercent: z.number().min(0).max(1000).optional(),
+      salesMaterials: money.optional(),
+      salesSalaryTotal: money.optional(),
+      salesMiscellaneous: money.optional(),
+      underProjectsTotal: money.optional(),
+      projectPosts: money.optional(),
+      currencyId: z.string().regex(/^[A-Z]{3}$/).optional(),
+      currencyRate: z.number().positive().max(1e6).optional(),
+      note: longText(1000).optional(),
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('PUT', `${P}/projects/budgets`)],
+    // Budgeting is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      writeAnswer(
+        await client.put(
+          `${P}/projects/budgets`,
+          compact({
+            id: input.budgetId,
+            projectID: input.projectId,
+            currencyID: input.currencyId,
+            materialCosts: input.materialCosts,
+            hourlyRate: input.hourRate,
+            totalFitterHours: input.totalHours,
+            pieceWork: input.pieceWork,
+            totalAddZones: input.totalAddZones,
+            socialFeesPercent: input.socialFeesPercent,
+            salesMaterials: input.salesMaterials,
+            salesSalaryTotal: input.salesSalaryTotal,
+            salesMiscellaneous: input.salesMiscellaneous,
+            underProjectsTotal: input.underProjectsTotal,
+            currencyRate: input.currencyRate,
+            projectPosts: input.projectPosts,
+            note: input.note,
+          }),
+        ),
+      ),
+  }),
+
+  /* ================================================================ changes: worksheets */
+  t('create_worksheets', 'Create Worksheets', {
+    description: `Create up to 100 worksheets (jobs) on projects, optionally each with a calendar event. Every row is checked before anything is sent; the answer has one outcome per row. ${CHANGE_NOTE}`,
+    inputShape: { items: batchItems(worksheetRow, 100) },
+    outputShape: batchOutputShape(),
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/worksheets`)],
+    batch: { maxItems: 100, itemLogFields: ['projectId', 'employeeId', 'startDate'] },
+    // Planning work is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      sendRows(input.items, (row: WorksheetRow) =>
+        client.post(`${P}/worksheets`, [worksheetBody(row)], { createCalenderEvent: row.calendarEvent ? true : undefined }),
+      ),
+  }),
+  t('update_worksheets', 'Update Worksheets', {
+    description: `Change up to 100 worksheets: employee, date, status (not started, in progress, partially completed), description, address, contact or cost code. Only the fields given change. ${CHANGE_NOTE}`,
+    inputShape: { items: batchItems(worksheetUpdateRow, 100) },
+    outputShape: batchOutputShape(),
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('PATCH', `${P}/worksheets`)],
+    batch: { maxItems: 100, itemLogFields: ['worksheetId', 'employeeId', 'startDate', 'status'] },
+    // Planning work is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      sendRows(
+        input.items,
+        (row: WorksheetUpdateRow) => client.patch(`${P}/worksheets`, [worksheetUpdateBody(row)]),
+        uniqueBy(input.items, row => row.worksheetId, 'worksheet'),
+      ),
+  }),
+  t('set_worksheet_statuses', 'Set Worksheet Statuses', {
+    description: `Set secondary statuses (yes/no marks) on worksheets. The status value id comes from ekomplet_get_worksheet with includeStatuses. ${CHANGE_NOTE}`,
+    inputShape: {
+      items: batchItems(
+        z.strictObject({
+          statusValueId: intId.describe('The status value on the worksheet.'),
+          templateId: intId.describe('Its template, from ekomplet_list_setup worksheet_status_templates.'),
+          value: z.boolean(),
+        }),
+        200,
+      ),
+    },
+    outputShape: batchOutputShape(),
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('PATCH', `${P}/worksheets/secondarystatuses`)],
+    batch: { maxItems: 200, itemLogFields: ['statusValueId', 'templateId', 'value'] },
+    // Marking a status is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      sendRows(
+        input.items,
+        row => client.patch(`${P}/worksheets/secondarystatuses`, [{ id: row.statusValueId, templateID: row.templateId, value: row.value }]),
+        uniqueBy(input.items, row => row.statusValueId, 'status value'),
+      ),
+  }),
+
+  /* ================================================================ changes: hours */
+  t('register_hours', 'Register Hours', {
+    description: `Register up to 200 hour registrations for employees on projects, for example a week of hours. Every row is checked before anything is sent; the answer has one outcome per row: repeat only rows that failed. ${CHANGE_NOTE}`,
+    inputShape: { items: batchItems(hourRow, 200) },
+    outputShape: batchOutputShape(),
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/fitterhours`)],
+    batch: { maxItems: 200, itemLogFields: ['employeeId', 'projectId', 'date', 'hours'] },
+    // Registering hours is none of the business functions (src/functions.ts); payroll is run in E-Komplet.
+    functions: [],
+    handler: async (client, input) => sendRows(input.items, (row: HourRow) => client.post(`${P}/fitterhours`, [hourBody(row)])),
+  }),
+  t('update_hours', 'Update Hours', {
+    description: `Correct up to 200 existing hour registrations by id: E-Komplet writes the registration as sent, so give all its fields. ${CHANGE_NOTE}`,
+    inputShape: { items: batchItems(z.strictObject({ hourId: id('hour registration'), ...hourRow.shape }), 200) },
+    outputShape: batchOutputShape(),
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/fitterhours`)],
+    batch: { maxItems: 200, itemLogFields: ['hourId', 'employeeId', 'projectId', 'date', 'hours'] },
+    // Correcting hours is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      sendRows(
+        input.items,
+        row => client.post(`${P}/fitterhours`, [hourBody(row, row.hourId)]),
+        uniqueBy(input.items, row => row.hourId, 'hour registration'),
+      ),
+  }),
+  t('register_my_hours', 'Register My Hours', {
+    description: `Register the person's own hours on projects (up to 50 rows), as their own employee in E-Komplet, found by their email. ${CHANGE_NOTE}`,
+    inputShape: { items: batchItems(myHourRow, 50) },
+    outputShape: batchOutputShape(),
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/fitters`), write('POST', `${P}/fitterhours`)],
+    batch: { maxItems: 50, itemLogFields: ['projectId', 'date', 'hours'] },
+    // Registering one's own hours is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => {
+      const employeeId = await myFitterId(client);
+      return sendRows(input.items, row => client.post(`${P}/fitterhours`, [hourBody({ ...row, employeeId })]));
+    },
+  }),
+
+  /* ================================================================ changes: employees */
+  t('create_employee', 'Create Employee', {
+    description: `Create an employee (montør or other) with number, name, start date and contact details. Pay details and user rights are not set here. ${CHANGE_NOTE}`,
+    inputShape: {
+      employeeNumber: shortText(50),
+      name: shortText(200),
+      startDate: dateSchema,
+      endDate: dateSchema.optional(),
+      email: z.string().trim().max(254).optional(),
+      phone: shortText(50).optional(),
+      jobPosition: shortText(200).optional(),
+      note: longText(2000).optional(),
+      isPlannable: z.boolean().optional().describe('Shown in planning.'),
+      isSalesPerson: z.boolean().optional(),
+      isShownInHourSummaries: z.boolean().optional(),
+      costCodeId: intId.optional(),
+      sumCostCodeId: intId.optional(),
+    },
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/fitters/create`)],
+    // An employee record is not a user and carries no pay here: none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => writeAnswer(await client.post(`${P}/fitters/create`, employeeBody(input))),
+  }),
+  t('update_employee', 'Update Employee', {
+    description: `Change an employee's number, name, dates, contact details, position or planning marks. E-Komplet needs employee number, name and start date on every change, so read the employee first. Pay details and user rights are not changed here. ${CHANGE_NOTE}`,
+    inputShape: {
+      employeeId: id('employee'),
+      employeeNumber: shortText(50),
+      name: shortText(200),
+      startDate: dateSchema,
+      endDate: dateSchema.optional(),
+      email: z.string().trim().max(254).optional(),
+      phone: shortText(50).optional(),
+      jobPosition: shortText(200).optional(),
+      note: longText(2000).optional(),
+      isPlannable: z.boolean().optional(),
+      isSalesPerson: z.boolean().optional(),
+      isShownInHourSummaries: z.boolean().optional(),
+      costCodeId: intId.optional(),
+      sumCostCodeId: intId.optional(),
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/fitters/{employeeId}`), write('POST', `${P}/fitters/update`)],
+    // No pay and no rights: none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => {
+      // E-Komplet's update takes the whole employee: the pay, user and planning fields this tool does not change are
+      // read just before and sent back as they are, so they are never cleared.
+      const current = rowsOf(readAnswer(await client.get(`${P}/fitters/${seg(input.employeeId, 'employeeId')}`))).find(
+        row => row.id === input.employeeId,
+      );
+      if (!current) throw new Error('No employee with that id on this E-Komplet site; nothing was changed.');
+      const kept = compact({
+        salaryID: current.salaryID,
+        salaryPeriodTypeID: current.salaryPeriodTypeID,
+        isIncludedInSalaryExport: current.isIncludedInSalaryExport,
+        userID: current.userID,
+        sortingKey: current.sortingKey,
+        locationIDs: Array.isArray(current.locations)
+          ? current.locations.map(location => asObject(location).id).filter(value => typeof value === 'string')
+          : undefined,
+        defaultWorkHours: current.defaultWorkHours ?? undefined,
+        isSubscribedToHourRegistrationEmails: current.isSubscribedToHourRegistrationEmails,
+        isHistoryIncludedInHourRegistrationEmails: current.isHistoryIncludedInHourRegistrationEmails,
+        isPlannable: current.isPlannable,
+        isSalesPerson: current.isSalesPerson,
+        isShownInHourSummaries: current.isShownInHourSummaries,
+        email: current.email,
+        phone: current.phone,
+        jobPosition: current.jobPosition,
+        note: current.note,
+        endDate: current.endDate,
+        costCodeID: asObject(current.costCode).id,
+        sumCostCodeID: asObject(current.sumCostCode).id,
+      });
+      return writeAnswer(await client.post(`${P}/fitters/update`, { ...kept, ...employeeBody(input), id: input.employeeId }));
+    },
+  }),
+
+  /* ================================================================ changes: customers, suppliers, contacts */
+  t('create_customer', 'Create Customer', {
+    description: `Create a customer (debitor) with name, CVR, EAN, contact details, payment terms and address. ${CHANGE_NOTE}`,
+    inputShape: {
+      name: shortText(300),
+      customerNumber: z.number().int().positive().max(9_999_999_999).optional().describe('Leave out to let E-Komplet number it.'),
+      cvr: z.string().regex(/^\d{8}$/).optional(),
+      ean: z.string().regex(/^\d{13}$/).optional(),
+      email: z.string().trim().max(254).optional(),
+      phone: shortText(50).optional(),
+      searchName: shortText(200).optional(),
+      description: longText(2000).optional(),
+      paymentTermId: intId.optional(),
+      priceGroupId: intId.optional(),
+      vatZoneId: intId.optional().describe('1 is domestic (the default).'),
+      currencyCode: z.string().regex(/^[A-Z]{3}$/).optional(),
+      projectType: z.enum(['mini', 'enterprise', 'service']).optional(),
+      projectManagerId: guidSchema.optional(),
+      attachOioubl: z.boolean().optional(),
+      usesHourSpecification: z.boolean().optional(),
+      address: addressSchema.optional(),
+    },
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/debtors`)],
+    // Creating a customer is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      writeAnswer(
+        await client.post(`${P}/debtors`, [
+          compact({
+            name: input.name,
+            reference: input.customerNumber,
+            cvr: input.cvr,
+            ean: input.ean,
+            email: input.email,
+            phone: input.phone,
+            searchName: input.searchName,
+            description: input.description,
+            paymentTermID: input.paymentTermId,
+            priceGroupId: input.priceGroupId,
+            customerVatZoneId: input.vatZoneId,
+            currencyCode: input.currencyCode,
+            projectType: input.projectType,
+            projectManagerId: input.projectManagerId,
+            attachOIOUBL: input.attachOioubl,
+            usesHourSpecification: input.usesHourSpecification,
+            associationAddress: input.address,
+          }),
+        ]),
+      ),
+  }),
+  t('create_supplier', 'Create Supplier', {
+    description: `Create a supplier (kreditor): name, CVR, contact details, payment terms, address, and whether it is a subcontractor. Bank details are never set here: they are entered in E-Komplet by someone who may. ${CHANGE_NOTE}`,
+    inputShape: {
+      name: shortText(300),
+      shortName: shortText(50).optional(),
+      supplierNumber: shortText(50).optional(),
+      cvr: z.string().regex(/^\d{8}$/).optional(),
+      ean: z.string().regex(/^\d{13}$/).optional(),
+      email: z.string().trim().max(254).optional(),
+      phone: shortText(50).optional(),
+      description: longText(2000).optional(),
+      paymentTermId: intId.optional(),
+      currencyId: z.string().regex(/^[A-Z]{3}$/).optional(),
+      isSubcontractor: z.boolean().optional(),
+      costCodeId: intId.optional(),
+      sumCostCodeId: intId.optional(),
+      address: addressSchema.optional(),
+      contact: z.strictObject({ name: shortText(200).optional(), phone: shortText(50).optional(), email: z.string().trim().max(254).optional() }).optional(),
+    },
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/creditors`)],
+    functions: ['supplier.create'],
+    handler: async (client, input) =>
+      writeAnswer(
+        await client.post(`${P}/creditors`, [
+          // No bank fields (iban, swiftbic, bankNumber, accountNumber, flNumber, bankAgreementID, paymentTypeID): who
+          // money goes to is never chosen here.
+          compact({
+            name: input.name,
+            shortName: input.shortName,
+            wholesalerNumber: input.supplierNumber,
+            cvr: input.cvr,
+            ean: input.ean,
+            email: input.email,
+            phone: input.phone,
+            description: input.description,
+            paymentTermID: input.paymentTermId,
+            currencyID: input.currencyId,
+            isSubcontractor: input.isSubcontractor,
+            costCodeID: input.costCodeId,
+            sumCostCodeID: input.sumCostCodeId,
+            associationAddress: input.address,
+            associationPerson: input.contact,
+          }),
+        ]),
+      ),
+  }),
+  t('save_contact', 'Save Contact', {
+    description: `Create a contact person on a customer or a supplier, or change one by id. ${CHANGE_NOTE}`,
+    inputShape: {
+      contactId: intId.optional().describe('Change this contact; leave out to create one.'),
+      customerId: intId.optional().describe('Create on this customer.'),
+      supplierId: intId.optional().describe('Create on this supplier.'),
+      name: shortText(200).optional(),
+      phone: shortText(50).optional(),
+      email: z.string().trim().max(254).optional(),
+      description: longText(1000).optional().describe('Role or note, for example "site manager".'),
+      ean: z.string().regex(/^\d{13}$/).optional(),
+      addressId: intId.optional(),
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/associatedpeople`)],
+    // A contact person is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => {
+      if (input.contactId === undefined && (input.customerId === undefined) === (input.supplierId === undefined)) {
+        throw new Error('To create a contact, give either customerId or supplierId.');
+      }
+      return writeAnswer(
+        await client.post(
+          `${P}/associatedpeople`,
+          compact({
+            id: input.contactId,
+            customerID: input.customerId,
+            wholesalerID: input.supplierId,
+            name: input.name,
+            phone: input.phone,
+            email: input.email,
+            description: input.description,
+            ean: input.ean,
+            associatedAddressID: input.addressId,
+          }),
+        ),
+      );
+    },
+  }),
+
+  /* ================================================================ changes: sales invoices */
+  t('create_project_invoice', 'Create Project Invoice', {
+    description: `Create a draft sales invoice (fakturagrundlag) for a project by its project number, from what is ready to invoice. The invoice is made by the key's user. It is not sent or booked here. If the answer has a warning, the invoice exists: do not create it again. ${CHANGE_NOTE}`,
+    inputShape: { projectNumber: shortText(50).describe('The project number; it must match exactly one project.') },
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/invoices/project`)],
+    functions: ['invoice.issue'],
+    handler: async (client, input) => writeAnswer(await client.post(`${P}/invoices/project`, { reference: input.projectNumber })),
+  }),
+  t('update_invoice_texts', 'Update Invoice Texts', {
+    description: `Change the texts on a sales invoice: work description, project description, billing note and work notes. Only the fields given change. ${CHANGE_NOTE}`,
+    inputShape: {
+      invoiceId: id('invoice'),
+      workDescription: longText(8000).optional(),
+      projectDescription: longText(8000).optional(),
+      billingNote: longText(4000).optional(),
+      workNotes: longText(8000).optional(),
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('PATCH', `${P}/invoices/{invoiceId}/descriptions`)],
+    // Changing texts is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => {
+      const { invoiceId, ...texts } = input;
+      const patch = compact(texts);
+      if (Object.keys(patch).length === 0) throw new Error('Give at least one text to change.');
+      return writeAnswer(await client.patch(`${P}/invoices/${seg(invoiceId, 'invoiceId')}/descriptions`, patch));
+    },
+  }),
+  t('set_invoice_requisition_number', 'Set Invoice Requisition Number', {
+    description: `Set or clear the requisition number (rekvisitionsnummer) on a draft invoice; E-Komplet changes it only on a draft. ${CHANGE_NOTE}`,
+    inputShape: { invoiceId: id('invoice'), requisitionNumber: z.string().max(100).describe('Empty to clear it.') },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('PATCH', `${P}/invoices/{invoiceId}/requisitionnumber`)],
+    // Changing a reference is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      writeAnswer(
+        await client.patch(`${P}/invoices/${seg(input.invoiceId, 'invoiceId')}/requisitionnumber`, {
+          requisitionNumber: input.requisitionNumber === '' ? null : input.requisitionNumber,
+        }),
+      ),
+  }),
+  t('add_invoice_lines', 'Add Invoice Lines', {
+    description: `Add up to 200 lines to draft invoices (fakturagrundlag). Each invoice is read first, and a row for an invoice that is not a draft is not sent. ${CHANGE_NOTE}`,
+    inputShape: { items: batchItems(invoiceLineRow, 200) },
+    outputShape: batchOutputShape(),
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/invoices/{invoiceId}`), write('POST', `${P}/invoicelines`)],
+    batch: { maxItems: 200, itemLogFields: ['invoiceId', 'quantity', 'salesPrice'] },
+    // Lines on a draft are none of the business functions; the draft is issued in E-Komplet (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      sendRows(input.items, async (row: InvoiceLineRow) => {
+        await assertDraftInvoice(client, row.invoiceId);
+        return client.post(`${P}/invoicelines`, [invoiceLineBody(row)]);
+      }),
+  }),
+  t('update_invoice_lines', 'Update Invoice Lines', {
+    description: `Change up to 200 lines of draft invoices; E-Komplet writes the line as sent, so give all its fields. A row for an invoice that is not a draft is not sent. ${CHANGE_NOTE}`,
+    inputShape: { items: batchItems(invoiceLineUpdateRow, 200) },
+    outputShape: batchOutputShape(),
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/invoices/{invoiceId}`), write('PUT', `${P}/invoiceLines`)],
+    batch: { maxItems: 200, itemLogFields: ['lineId', 'invoiceId', 'quantity', 'salesPrice'] },
+    // Lines on a draft are none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      sendRows(
+        input.items,
+        async row => {
+          await assertDraftInvoice(client, row.invoiceId);
+          return client.put(`${P}/invoiceLines`, [invoiceLineBody(row, row.lineId)]);
+        },
+        uniqueBy(input.items, row => row.lineId, 'line'),
+      ),
+  }),
+  t('delete_invoice_lines', 'Delete Invoice Lines', {
+    description: `Delete up to 100 lines of draft invoices. Each line's invoice is read just before, and a line on an invoice that is not a draft is not deleted. ${CHANGE_NOTE}`,
+    inputShape: { items: batchItems(z.strictObject({ lineId: id('invoice line') }), 100) },
+    outputShape: batchOutputShape(),
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/invoicelines/{lineId}`), read(`${P}/invoices/{invoiceId}`), write('DELETE', `${P}/invoicelines`)],
+    batch: { maxItems: 100, itemLogFields: ['lineId'] },
+    // Deleting a draft line is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => deleteDraftInvoiceLines(client, input),
+  }),
+  t('delete_draft_invoices', 'Delete Draft Invoices', {
+    description: `Delete up to 50 draft invoices (fakturagrundlag). Each invoice is read just before, and only one that is still a draft is deleted; a booked or sent invoice is never deleted. ${CHANGE_NOTE}`,
+    inputShape: { items: batchItems(z.strictObject({ invoiceId: id('invoice') }), 50) },
+    outputShape: batchOutputShape(),
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/invoices/{invoiceId}`), write('DELETE', `${P}/invoices`)],
+    batch: { maxItems: 50, itemLogFields: ['invoiceId'] },
+    // Deleting a draft is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => deleteDraftInvoices(client, input),
+  }),
+
+  /* ================================================================ changes: offers */
+  t('create_offer', 'Create Offer', {
+    description: `Create an offer (tilbud) for a customer or a quick customer, as the offer editor does: the number comes from the site's series unless given, and price group, profit group and payment terms follow the customer. Add lines with ekomplet_add_offer_lines. ${CHANGE_NOTE}`,
+    inputShape: offerFields,
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/offers`)],
+    // An offer is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => {
+      if (input.customerId === undefined && input.quickCustomerName === undefined) {
+        throw new Error('Give customerId or quickCustomerName.');
+      }
+      return writeAnswer(await client.post(`${P}/offers`, [offerBody(input)]));
+    },
+  }),
+  t('update_offer', 'Update Offer', {
+    description: `Change an offer that is still open; only the fields given change, and an empty text clears it. A new customer clears contact person, quick customer and payment terms unless new ones are given. Accepted, rejected or closed offers are refused by E-Komplet. ${CHANGE_NOTE}`,
+    inputShape: { offerId: id('offer'), ...offerFields },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('PUT', `${P}/offers`)],
+    // An offer is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => {
+      const { offerId, ...fields } = input;
+      return writeAnswer(await client.put(`${P}/offers`, [{ ...offerBody(fields), id: offerId }]));
+    },
+  }),
+  t('update_offer_texts', 'Update Offer Texts', {
+    description: `Set the title, description and note on up to 100 offers; an empty text clears it. ${CHANGE_NOTE}`,
+    inputShape: {
+      items: batchItems(
+        z.strictObject({ offerId: id('offer'), title: z.string().max(300).optional(), description: longText(8000).optional(), note: longText(4000).optional() }),
+        100,
+      ),
+    },
+    outputShape: batchOutputShape(),
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('PUT', `${P}/offers/texts`)],
+    batch: { maxItems: 100, itemLogFields: ['offerId'] },
+    // Offer texts are none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      sendRows(
+        input.items,
+        row => client.put(`${P}/offers/texts`, [compact({ offerID: row.offerId, title: row.title, description: row.description, note: row.note })]),
+        uniqueBy(input.items, row => row.offerId, 'offer'),
+      ),
+  }),
+  t('add_offer_lines', 'Add Offer Lines', {
+    description: `Add up to 200 lines to offers: work, items, standard items, subcontracts, free text, headers, blank lines and subtotals. Prices are worked out as in the offer editor. ${CHANGE_NOTE}`,
+    inputShape: { items: batchItems(offerLineRow, 200) },
+    outputShape: batchOutputShape(),
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/offers/lines`)],
+    batch: { maxItems: 200, itemLogFields: ['offerId', 'lineType', 'quantity', 'salesPrice'] },
+    // Offer lines are none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => sendRows(input.items, (row: OfferLineRow) => client.post(`${P}/offers/lines`, [offerLineBody(row)])),
+  }),
+  t('update_offer_lines', 'Update Offer Lines', {
+    description: `Replace up to 200 offer lines by id: E-Komplet writes every field but the position as sent, so give the whole line. ${CHANGE_NOTE}`,
+    inputShape: { items: batchItems(offerLineUpdateRow, 200) },
+    outputShape: batchOutputShape(),
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('PUT', `${P}/offers/lines`)],
+    batch: { maxItems: 200, itemLogFields: ['lineId', 'offerId', 'quantity', 'salesPrice'] },
+    // Offer lines are none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      sendRows(
+        input.items,
+        row => client.put(`${P}/offers/lines`, [offerLineBody(row, row.lineId)]),
+        uniqueBy(input.items, row => row.lineId, 'line'),
+      ),
+  }),
+
+  /* ================================================================ changes: budgets and setup */
+  t('save_budget', 'Save Budget', {
+    description: `Create a financial budget for an account and a period, or change one by id: amount, account, department, carrier and purpose. ${CHANGE_NOTE}`,
+    inputShape: {
+      budgetId: intId.optional().describe('Change this budget; leave out to create one.'),
+      description: shortText(300).optional(),
+      startDate: dateSchema,
+      endDate: dateSchema,
+      amount: money,
+      accountId: intId.describe('The account (finanskonto) the budget is for.'),
+      departmentId: intId.optional(),
+      carrierId: intId.optional(),
+      purposeId: intId.optional(),
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/budgets`)],
+    // A budget is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      writeAnswer(
+        await client.post(
+          `${P}/budgets`,
+          compact({
+            id: input.budgetId,
+            description: input.description,
+            startDate: dateTime(input.startDate),
+            endDate: dateTime(input.endDate),
+            amount: input.amount,
+            finAccountID: input.accountId,
+            dimensionDepartmentID: input.departmentId,
+            dimensionCarrierID: input.carrierId,
+            dimensionPurposeID: input.purposeId,
+          }),
+        ),
+      ),
+  }),
+  t('save_dimension', 'Save Dimension', {
+    description: `Create a department, carrier (bærer) or purpose (formål), or change or deactivate one by id. These are the site's setup. ${CHANGE_NOTE}`,
+    inputShape: {
+      kind: z.enum(['department', 'carrier', 'purpose']),
+      dimensionId: intId.optional().describe('Change this one; leave out to create one (then name is needed).'),
+      ...dimensionFields,
+      isActive: z.boolean().optional().describe('Only when changing one: false deactivates it.'),
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: Object.values(DIMENSIONS).flatMap(path => [write('POST', `${P}/${path}`), write('PUT', `${P}/${path}`)]),
+    // Setup, none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => {
+      const { kind, dimensionId, isActive, ...fields } = input;
+      const path = `${P}/${DIMENSIONS[kind]}`;
+      if (dimensionId === undefined) {
+        if (!fields.name) throw new Error('A new one needs a name.');
+        if (isActive !== undefined) throw new Error('isActive is only for changing one.');
+        return writeAnswer(await client.post(path, compact(fields)));
+      }
+      return writeAnswer(await client.put(path, compact({ id: dimensionId, ...fields, isActive })));
+    },
+  }),
+  t('create_cost_codes', 'Create Cost Codes', {
+    description: `Create cost codes (arter), sum cost codes (sumarter) or a cost code template. These are the site's setup. ${CHANGE_NOTE}`,
+    inputShape: {
+      kind: z.enum(['cost_code', 'sum_cost_code', 'template']),
+      name: shortText(200),
+      alias: shortText(50).optional(),
+      color: z.string().regex(/^#?[0-9A-Fa-f]{6}$/).optional(),
+      isActive: z.boolean().optional(),
+      sumCostCodeIds: z.array(intId).max(100).optional().describe('cost_code: the sum cost codes it belongs to.'),
+      canAddHours: z.boolean().optional().describe('cost_code only.'),
+      canAddMaterials: z.boolean().optional().describe('cost_code only.'),
+      canAddDirectPosts: z.boolean().optional().describe('cost_code only.'),
+      costCodes: z
+        .array(z.strictObject({ costCodeId: intId, sumCostCodeId: intId.optional(), ordering: z.number().int().min(0).max(10000).optional() }))
+        .max(500)
+        .optional()
+        .describe('sum_cost_code: the cost codes in it; template: the cost codes in it.'),
+      sumCostCodes: z
+        .array(z.strictObject({ sumCostCodeId: intId, ordering: z.number().int().min(0).max(10000).optional() }))
+        .max(500)
+        .optional()
+        .describe('template only.'),
+    },
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/costcodes`), write('POST', `${P}/sumcostcodes`), write('POST', `${P}/costcodetemplates`)],
+    // Setup, none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => {
+      if (input.kind === 'cost_code') {
+        return writeAnswer(
+          await client.post(`${P}/costcodes`, [
+            compact({
+              name: input.name,
+              alias: input.alias,
+              color: input.color,
+              isActive: input.isActive,
+              sumCostCodeIDs: input.sumCostCodeIds,
+              canAddFitterHours: input.canAddHours,
+              canAddMaterials: input.canAddMaterials,
+              canAddDirectPosts: input.canAddDirectPosts,
+            }),
+          ]),
+        );
+      }
+      if (input.kind === 'sum_cost_code') {
+        return writeAnswer(
+          await client.post(`${P}/sumcostcodes`, [
+            compact({
+              name: input.name,
+              alias: input.alias,
+              color: input.color,
+              isActive: input.isActive,
+              relatedCostCodes: input.costCodes?.map(code => compact({ costCodeId: code.costCodeId, sumOrdering: code.ordering })),
+            }),
+          ]),
+        );
+      }
+      return writeAnswer(
+        await client.post(`${P}/costcodetemplates`, [
+          compact({
+            name: input.name,
+            isActive: input.isActive,
+            costCodes: input.costCodes?.map(code => compact({ costCodeID: code.costCodeId, sumCostCodeID: code.sumCostCodeId, ordering: code.ordering })),
+            sumCostCodes: input.sumCostCodes?.map(code => compact({ sumCostCodeID: code.sumCostCodeId, ordering: code.ordering })),
+          }),
+        ]),
+      );
+    },
+  }),
+  t('create_units', 'Create Units', {
+    description: `Create units the site measures in (stk., meter, timer); all or none. These are the site's setup. ${CHANGE_NOTE}`,
+    inputShape: {
+      units: z
+        .array(z.strictObject({ name: shortText(50), shortName: z.string().trim().min(1).max(4) }))
+        .min(1)
+        .max(500),
+    },
+    annotations: CREATE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/units`)],
+    // Setup, none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) =>
+      writeAnswer(await client.post(`${P}/units`, { units: input.units.map(unit => ({ unitName: unit.name, unitShortName: unit.shortName })) })),
+  }),
+
+  /* ================================================================ changes: user roles */
+  t('change_user_roles', 'Change User Roles', {
+    description: `Give a user roles in E-Komplet, or take roles away. Role ids come from ekomplet_list_setup roles. ${CHANGE_NOTE}`,
+    inputShape: {
+      userId: guidSchema,
+      add: z.array(guidSchema).max(50).optional(),
+      remove: z.array(guidSchema).max(50).optional(),
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [write('POST', `${P}/roles/user/add`), write('POST', `${P}/roles/user/remove`)],
+    // A role can be an administrator role: both functions.
+    functions: ['user.assign_role', 'user.grant_admin'],
+    handler: async (client, input) => {
+      if (!input.add?.length && !input.remove?.length) throw new Error('Give roles to add or remove.');
+      const added = input.add?.length
+        ? writeAnswer(await client.post(`${P}/roles/user/add`, { userID: input.userId, roleIDs: input.add }))
+        : undefined;
+      const removed = input.remove?.length
+        ? writeAnswer(await client.post(`${P}/roles/user/remove`, { userID: input.userId, roleIDs: input.remove }))
+        : undefined;
+      return compact({ added, removed });
+    },
+  }),
+];
+
+/** The path for a list of contacts or addresses: by one owner, by id, or all. */
+function byOne(
+  resource: 'associatedpeople' | 'associatedaddresses',
+  input: { customerId?: number; supplierId?: number; projectId?: number; worksheetId?: number; contactId?: number; addressId?: number },
+): string {
+  const given = [
+    ['debtor', input.customerId],
+    ['wholesaler', input.supplierId],
+    ['project', input.projectId],
+    ['worksheet', input.worksheetId],
+    ['', input.contactId ?? input.addressId],
+  ].filter(([, value]) => value !== undefined) as Array<[string, number]>;
+  if (given.length > 1) throw new Error('Give at most one of the ids.');
+  const [owner, value] = given[0] ?? ['', undefined];
+  if (value === undefined) return `${P}/${resource}`;
+  return owner ? `${P}/${resource}/${owner}/${seg(value, 'id')}` : `${P}/${resource}/${seg(value, 'id')}`;
+}
+
+function worksheetBody(row: WorksheetRow) {
+  return compact({
+    externalWorksheetDTO: compact({
+      projectID: row.projectId,
+      fitterID: row.employeeId,
+      startDate: dateTime(row.startDate),
+      startTime: dateTime(row.startTime),
+      description: row.description,
+      fitterNote: row.employeeNote,
+      associatedPersonID: row.contactPersonId,
+      address: row.address,
+      addressDescription: row.addressNote,
+      personDescription: row.contactNote,
+    }),
+    calendarEventsDTOs: row.calendarEvent
+      ? [
+          compact({
+            title: row.calendarEvent.title,
+            description: row.calendarEvent.description,
+            start: dateTime(row.calendarEvent.start),
+            end: dateTime(row.calendarEvent.end),
+            isAllDay: row.calendarEvent.isAllDay,
+            categoryID: row.calendarEvent.categoryId,
+            isLocked: row.calendarEvent.isLocked,
+            fitterIDS: row.calendarEvent.employeeIds,
+          }),
+        ]
+      : undefined,
+  });
+}
+
+function worksheetUpdateBody(row: WorksheetUpdateRow) {
+  return compact({
+    worksheetID: row.worksheetId,
+    fitterID: row.employeeId,
+    projectID: row.projectId,
+    startDate: dateTime(row.startDate),
+    status: row.status === undefined ? undefined : WORKSHEET_STATUS[row.status],
+    description: row.description,
+    fitterNote: row.employeeNote,
+    projectCostCodeID: row.projectCostCodeId,
+    associatedAddressID: row.addressId,
+    associatedAddress: row.address,
+    associatedAddress2: row.address2,
+    associatedAddressZipCode: row.zipCode,
+    associatedAddressDescription: row.addressNote,
+    associatedPersonID: row.contactPersonId,
+    associatedPersonName: row.contactName,
+    associatedPersonPhone: row.contactPhone,
+    associatedPersonEmail: row.contactEmail,
+    associatedPersonDescription: row.contactNote,
+  });
+}
+
+function employeeBody(input: {
+  employeeNumber: string;
+  name: string;
+  startDate: string;
+  endDate?: string;
+  email?: string;
+  phone?: string;
+  jobPosition?: string;
+  note?: string;
+  isPlannable?: boolean;
+  isSalesPerson?: boolean;
+  isShownInHourSummaries?: boolean;
+  costCodeId?: number;
+  sumCostCodeId?: number;
+}) {
+  // No salary id, salary period, salary export, user link or locations: pay and rights are set in E-Komplet.
+  return compact({
+    employeeNumber: input.employeeNumber,
+    name: input.name,
+    startDate: dateTime(input.startDate),
+    endDate: dateTime(input.endDate),
+    email: input.email,
+    phone: input.phone,
+    jobPosition: input.jobPosition,
+    note: input.note,
+    isPlannable: input.isPlannable,
+    isSalesPerson: input.isSalesPerson,
+    isShownInHourSummaries: input.isShownInHourSummaries,
+    costCodeID: input.costCodeId,
+    sumCostCodeID: input.sumCostCodeId,
+  });
+}
+
+/** The answer of a batch tool, as its handler returns it (src/batch.ts). */
+export function asBatchOutcome(tool: ToolDefinition, data: unknown): BatchOutcome | undefined {
+  if (!tool.batch || typeof data !== 'object' || data === null) return undefined;
+  const outcome = data as Partial<BatchOutcome>;
+  return Array.isArray(outcome.items) && typeof outcome.total === 'number' ? (outcome as BatchOutcome) : undefined;
+}
+
+export function findTool(name: string): ToolDefinition | undefined {
+  return EKOMPLET_TOOLS.find(tool => tool.name === name);
+}
+
+/** Validate the tool policy environment. Cheap; runs for every server instance. */
+export function validateToolConfig(): void {
+  validatePolicyConfig(EKOMPLET_TOOLS.map(tool => tool.name));
+}
+
+/**
+ * Startup checks for entry points (transports, gateway): tool policy plus a
+ * writable audit log. The audit check is not repeated per HTTP request, so
+ * read tools keep working if the log becomes unwritable later; write tools
+ * then fail closed when their start record cannot be written.
+ */
+export function validateStartupConfig(): void {
+  validateToolConfig();
+  assertAuditLogWritable();
+}
+
+/** Tools enabled on this instance (EKOMPLET_DISABLED_TOOLS removes them entirely). */
+export function enabledTools(): ToolDefinition[] {
+  return EKOMPLET_TOOLS.filter(tool => !isToolDisabled(tool.name));
+}
+
+export function registerTools(server: McpServer, client: RedactingClient): void {
+  validateToolConfig();
+  for (const tool of enabledTools()) {
+    server.registerTool(
+      tool.name,
+      {
+        title: tool.title,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+        ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
+        annotations: tool.annotations,
+      },
+      async (input: Record<string, unknown>) => {
+        try {
+          // In a scope with this server's redactor, like a gateway call: audit records and context are redacted.
+          return mcpToolResult(tool, await runInCallScope({ redactor: client.redactor }, () => executeTool(tool, client, input)));
+        } catch (error) {
+          // Central redaction with this instance's secrets: no error text reaches the client unredacted.
+          return {
+            isError: true,
+            content: [{ type: 'text' as const, text: formatUnknownError(error, client.redactor) }],
+          };
+        }
+      },
+    );
+  }
+}
+
+/** Optional call context supplied by an embedding host. */
+export interface CallContext {
+  /** Caller identity, recorded in audit events. */
+  caller?: string;
+  /** Request id to reuse in audit events, for correlation with the host's own log. */
+  requestId?: string;
+  /**
+   * Gateway only: the person to act as, as the host verified them (src/act-as.ts). Never written to audit events.
+   * Without it the call runs as the key's own user.
+   */
+  actAs?: ActAs;
+}
+
+function contextString(value: unknown, max: number): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  // Redacted before it is cut short: a cut key would no longer match the redactor.
+  const trimmed = redactInScope(value).trim();
+  return trimmed ? trimmed.slice(0, max) : undefined;
+}
+
+/** Normalise a host-supplied context; malformed values are ignored. */
+export function normaliseCallContext(context: unknown): { requestId: string; caller?: string } {
+  const value = (context && typeof context === 'object' ? context : {}) as Record<string, unknown>;
+  return {
+    requestId: contextString(value.requestId, 200) ?? newRequestId(),
+    caller: contextString(value.caller, 320),
+  };
+}
+
+/**
+ * Run one validated tool call through the instance policy and the audit
+ * log. Used by both the MCP server and the gateway entry point.
+ */
+export async function executeTool(
+  tool: ToolDefinition,
+  client: RedactingClient,
+  input: Record<string, unknown>,
+  context?: CallContext,
+): Promise<unknown> {
+  const { requestId, caller } = normaliseCallContext(context);
+  // A batch is audited as one call with its number of rows; the outcome per row goes in the finish record as counts.
+  const rows = tool.batch && Array.isArray(input.items) ? input.items.length : undefined;
+  const target = rows === undefined ? auditTarget(input) : { ...auditTarget(input), items: rows };
+  const { redactor } = client;
+
+  const policy = checkToolPolicy(tool.name, tool.annotations.readOnlyHint);
+  const inputPolicy = policy.allowed ? checkInputPolicy(tool.name, input) : policy;
+  if (!inputPolicy.allowed) {
+    await writeAuditEvent(
+      { requestId, tool: tool.name, caller, action: 'policy_denied', target, reason: inputPolicy.reason },
+      { redactor },
+    );
+    throw new Error(inputPolicy.reason);
+  }
+
+  // Write tools fail closed: no write runs without its start record.
+  await writeAuditEvent(
+    { requestId, tool: tool.name, caller, action: 'start', target, reason: policy.reason },
+    { required: !tool.annotations.readOnlyHint, redactor },
+  );
+  const startedAt = performance.now();
+
+  try {
+    const handlerClient = tool.annotations.readOnlyHint ? readOnlyClient(client, tool.name) : client;
+    const result = await tool.handler(handlerClient, input as never);
+    const batch = asBatchOutcome(tool, result);
+    await writeAuditEvent({
+      requestId,
+      tool: tool.name,
+      caller,
+      action: 'finish',
+      target: batch ? { ...target, ok: batch.ok, failed: batch.failed, unknown: batch.unknown } : target,
+      status: batch && batchChangedNothing(batch) ? 'error' : 'ok',
+      durationMs: Math.round(performance.now() - startedAt),
+    }, { redactor });
+    return result;
+  } catch (error) {
+    await writeAuditEvent({
+      requestId,
+      tool: tool.name,
+      caller,
+      action: 'error',
+      target,
+      status: 'error',
+      durationMs: Math.round(performance.now() - startedAt),
+      error,
+    }, { redactor });
+    throw error;
+  }
+}
+
+const MAX_REJECTED_FIELDS = 20;
+const MAX_REJECTED_FIELD_LENGTH = 64;
+
+/** Audit a call rejected before execution (unknown tool or invalid input); field names only. */
+export async function auditRejectedCall(
+  toolName: string,
+  input: unknown,
+  reason: string,
+  context?: unknown,
+): Promise<void> {
+  const { requestId, caller } = normaliseCallContext(context);
+  const fields =
+    input && typeof input === 'object' && !Array.isArray(input)
+      ? Object.keys(input)
+          .sort()
+          .slice(0, MAX_REJECTED_FIELDS)
+          .map(key => redactInScope(key).slice(0, MAX_REJECTED_FIELD_LENGTH))
+      : [];
+  await writeAuditEvent({
+    requestId,
+    tool: redactInScope(toolName).slice(0, 100),
+    caller,
+    action: 'rejected',
+    target: { fields },
+    reason: redactInScope(reason).slice(0, 200),
+  });
+}
+
+/** Compact JSON (no pretty-printing): indentation only costs tokens. */
+export function compactJson(data: unknown): string {
+  return JSON.stringify(data ?? null);
+}
+
+/** In front of an answer that did not fit the tool's fixed form: the call went through, the data is below as text. */
+export const OUTPUT_NOT_IN_FORM_NOTE =
+  "The call succeeded, but the answer did not match the tool's declared output form, so it is given as text only below. Do not repeat the call.";
+
+/**
+ * The MCP result of a successful call. A tool with a fixed form returns its data as structuredContent too, after
+ * checking it against the form; the JSON text stays first for clients that read only text. An answer that does not fit
+ * is never refused: it goes on as text only, behind a note that the call succeeded, marked as an error for the protocol
+ * only, because a client that has the form refuses a successful answer without structuredContent (and so does the
+ * SDK's own server).
+ */
+export function mcpToolResult(tool: ToolDefinition, data: unknown) {
+  const content: Array<{ type: 'text'; text: string }> = [{ type: 'text', text: compactJson(data) }];
+  // A batch says first what happened to its rows (src/batch.ts). It is an error only when every row certainly failed.
+  const batch = asBatchOutcome(tool, data);
+  if (batch) {
+    content.unshift({ type: 'text', text: batchSummary(batch) });
+    if (batchChangedNothing(batch)) {
+      if (tool.returnsUpstreamContent) content.push({ type: 'text', text: UNTRUSTED_RESULT_NOTE });
+      return { isError: true, content };
+    }
+  }
+  if (tool.returnsUpstreamContent) {
+    content.push({ type: 'text', text: UNTRUSTED_RESULT_NOTE });
+  }
+  if (!tool.outputSchema) return { content };
+  if (!tool.outputSchema.safeParse(data).success) {
+    return { isError: true, content: [{ type: 'text' as const, text: OUTPUT_NOT_IN_FORM_NOTE }, ...content] };
+  }
+  return { content, structuredContent: data as Record<string, unknown> };
+}

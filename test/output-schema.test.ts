@@ -2,16 +2,15 @@
 // MCP server and in the gateway catalog, and returns its data as structuredContent in that form. An answer that does
 // not fit is never refused: it goes on as text only.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { exampleGatewayTools, exampleToolCatalog } from '../src/gateway.js';
-import { decimalString, isoDate } from '../src/example/invoices.js';
-import { EXAMPLE_TOOLS, mcpToolResult, OUTPUT_NOT_IN_FORM_NOTE } from '../src/tools/example.js';
+import { ekompletGatewayTools, ekompletToolCatalog } from '../src/gateway.js';
+import { EKOMPLET_TOOLS, mcpToolResult, OUTPUT_NOT_IN_FORM_NOTE } from '../src/tools/ekomplet.js';
 import { BASE, connect, gateway, texts } from './helpers.js';
 
 const originalEnv = { ...process.env };
 
 beforeEach(() => {
   for (const name of Object.keys(process.env)) {
-    if (name.startsWith('EXAMPLE_')) delete process.env[name];
+    if (name.startsWith('EKOMPLET_')) delete process.env[name];
   }
 });
 
@@ -19,61 +18,89 @@ afterEach(() => {
   process.env = { ...originalEnv };
 });
 
-const INVOICE = {
-  id: 9001,
-  number: 'F-1042',
-  issueDate: '2026-11-27T00:00:00Z',
-  dueDate: '2026-12-11',
-  currency: 'dkk',
-  total: '12400.5',
+const PROJECT = {
+  projectID: 2314,
+  reference: '2314',
+  projectName: 'Tavleskift, Demovej 4',
+  customerID: 77,
+  isClosed: false,
+  isWorkInProgress: true,
+  coverageInPercent: 31.5,
+  projectBudget: {
+    projectBudgetCostResponseDTO: { fitterHoursTotal: 40, total: 52000, materials: 18000, salaryTotal: 30000 },
+    projectBudgetSalesResponseDTO: { total: 76000 },
+  },
+  projectExpectedValues: { hoursExpected: 44, totalTurnOverExp: 78000, totalPurchases: 19000, totalLaborExp: 33000 },
+  fitterHours: [
+    { hourSpent: 30, isBilled: true },
+    { hourSpent: 12.5, isBilled: false },
+  ],
+  invoiceIDs: [1, 2],
+  purchaseOrderIDs: [5],
+  worksheetIDs: [8, 9, 10],
   internalNote: 'not part of the form',
 };
-const IN_FORM = { id: '9001', number: 'F-1042', date: '2026-11-27', dueDate: '2026-12-11', currency: 'DKK', total: '12400.50' };
-const ROUTES = { [`GET ${BASE}/invoices/9001`]: { body: INVOICE } };
+const IN_FORM = {
+  projectId: '2314',
+  reference: '2314',
+  name: 'Tavleskift, Demovej 4',
+  customerId: '77',
+  isClosed: false,
+  isWorkInProgress: true,
+  coveragePercent: 31.5,
+  hours: { budget: 40, expected: 44, registered: 42.5, registeredNotBilled: 12.5, overBudget: 2.5 },
+  budget: { costTotal: 52000, materialsCost: 18000, salaryCost: 30000, salesTotal: 76000 },
+  expected: { turnover: 78000, purchases: 19000, labour: 33000 },
+  invoiceCount: 2,
+  purchaseInvoiceCount: 1,
+  worksheetCount: 3,
+};
+const ROUTES = { [`POST ${BASE}/api/v4/projects/search`]: { body: { data: [PROJECT], total: 1, hasErrors: false } } };
 
 describe('the form', () => {
   it('is declared as an object schema on the tools that have one, without format or $schema', () => {
-    const invoice = exampleGatewayTools.find(t => t.name === 'get_invoice')!;
-    expect(invoice.outputSchema?.type).toBe('object');
-    expect(invoice.outputSchema?.additionalProperties).toBe(false);
-    expect(JSON.stringify(invoice.outputSchema)).not.toMatch(/"format"|\$schema/);
-    expect(exampleGatewayTools.find(t => t.name === 'get_item')).not.toHaveProperty('outputSchema');
-    expect(exampleToolCatalog.find(t => t.name === 'get_invoice')?.outputSchema).toEqual(invoice.outputSchema);
+    const economy = ekompletGatewayTools.find(t => t.name === 'get_project_economy')!;
+    expect(economy.outputSchema?.type).toBe('object');
+    expect(economy.outputSchema?.additionalProperties).toBe(false);
+    expect(JSON.stringify(economy.outputSchema)).not.toMatch(/"format"|\$schema/);
+    expect(ekompletGatewayTools.find(t => t.name === 'get_project')).not.toHaveProperty('outputSchema');
+    expect(ekompletToolCatalog.find(t => t.name === 'get_project_economy')?.outputSchema).toEqual(economy.outputSchema);
   });
 
   it('has an object root on every tool that declares one', () => {
-    for (const tool of exampleGatewayTools.filter(t => t.outputSchema)) expect(tool.outputSchema?.type, tool.name).toBe('object');
-  });
-
-  it('writes amounts as decimal strings without a float, and dates as ISO dates', () => {
-    expect(decimalString('12400.5')).toBe('12400.50');
-    expect(decimalString('-3')).toBe('-3.00');
-    expect(decimalString(19.9)).toBe('19.90');
-    expect(decimalString(0.1 + 0.2)).toBe('0.30');
-    expect(decimalString(19.999)).toBeNull();
-    expect(decimalString(1e21)).toBeNull();
-    expect(decimalString('1.005')).toBeNull();
-    expect(decimalString('12.400,50')).toBeNull();
-    expect(isoDate('2026-11-27T10:00:00+01:00')).toBe('2026-11-27');
-    expect(isoDate('27.11.2026')).toBeNull();
+    for (const tool of ekompletGatewayTools.filter(t => t.outputSchema)) expect(tool.outputSchema?.type, tool.name).toBe('object');
   });
 });
 
 describe('the gateway', () => {
   it('returns the data in the form as structuredContent and as text', async () => {
-    const { gw } = gateway(ROUTES);
-    const result = await gw.callTool('get_invoice', { invoiceId: '9001' });
+    const { gw, fetchImpl } = gateway(ROUTES);
+    const result = await gw.callTool('get_project_economy', { projectId: 2314 });
     expect(result.isError).toBeUndefined();
     expect(result.structuredContent).toEqual(IN_FORM);
-    const tool = EXAMPLE_TOOLS.find(t => t.name === 'example_get_invoice')!;
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body))).toMatchObject({ id: 2314, includeFitterHours: true });
+    const tool = EKOMPLET_TOOLS.find(t => t.name === 'ekomplet_get_project_economy')!;
     expect(tool.outputSchema!.safeParse(result.structuredContent).success).toBe(true);
     expect(texts(result)[0]).toContain(JSON.stringify(IN_FORM));
   });
 
   it('keeps the form for a field the vendor did not give: null, never left out', async () => {
-    const { gw } = gateway({ [`GET ${BASE}/invoices/9002`]: { body: { id: 9002 } } });
-    const result = await gw.callTool('get_invoice', { invoiceId: '9002' });
-    expect(result.structuredContent).toEqual({ id: '9002', number: null, date: null, dueDate: null, currency: null, total: null });
+    const { gw } = gateway({ [`POST ${BASE}/api/v4/projects/search`]: { body: { data: [{ projectID: 9 }] } } });
+    const result = await gw.callTool('get_project_economy', { projectId: 9 });
+    expect(result.structuredContent).toMatchObject({
+      projectId: '9',
+      reference: null,
+      coveragePercent: null,
+      hours: { budget: null, expected: null, registered: 0, registeredNotBilled: 0, overBudget: null },
+      invoiceCount: 0,
+    });
+  });
+
+  it('says so when the project is not on the site', async () => {
+    const { gw } = gateway({ [`POST ${BASE}/api/v4/projects/search`]: { body: { data: [] } } });
+    const result = await gw.callTool('get_project_economy', { projectId: 9 });
+    expect(result.isError).toBe(true);
+    expect(texts(result)[0]).toContain('No project with that id');
   });
 });
 
@@ -81,17 +108,17 @@ describe('the MCP server', () => {
   it('lists the form and returns structuredContent the SDK client checks against it', async () => {
     const { mcpClient } = await connect(ROUTES);
     const { tools } = await mcpClient.listTools();
-    expect(tools.find(t => t.name === 'example_get_invoice')?.outputSchema?.type).toBe('object');
-    expect(tools.find(t => t.name === 'example_get_item')?.outputSchema).toBeUndefined();
-    const result = await mcpClient.callTool({ name: 'example_get_invoice', arguments: { invoiceId: '9001' } });
+    expect(tools.find(t => t.name === 'ekomplet_get_project_economy')?.outputSchema?.type).toBe('object');
+    expect(tools.find(t => t.name === 'ekomplet_get_project')?.outputSchema).toBeUndefined();
+    const result = await mcpClient.callTool({ name: 'ekomplet_get_project_economy', arguments: { projectId: 2314 } });
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toEqual(IN_FORM);
     expect(texts(result)[0]).toBe(JSON.stringify(IN_FORM));
   });
 
   it('passes an answer that does not fit on as text only, never refused', () => {
-    const tool = EXAMPLE_TOOLS.find(t => t.name === 'example_get_invoice')!;
-    const wrong = { ...IN_FORM, total: 12400.5 };
+    const tool = EKOMPLET_TOOLS.find(t => t.name === 'ekomplet_get_project_economy')!;
+    const wrong = { ...IN_FORM, invoiceCount: 'two' };
     const result = mcpToolResult(tool, wrong);
     expect(result).not.toHaveProperty('structuredContent');
     expect(result.isError).toBe(true);
@@ -100,7 +127,7 @@ describe('the MCP server', () => {
   });
 
   it('leaves a tool without a form as it was: text only', () => {
-    const tool = EXAMPLE_TOOLS.find(t => t.name === 'example_get_item')!;
+    const tool = EKOMPLET_TOOLS.find(t => t.name === 'ekomplet_get_project')!;
     expect(mcpToolResult(tool, { id: 'i1' })).not.toHaveProperty('structuredContent');
   });
 });

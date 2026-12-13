@@ -7,7 +7,7 @@
 // environment holds it where a number or a switch was expected.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FRAGMENT_LENGTH, MAX_REDACT_DEPTH, redactDeep, SecretRedactor } from '../src/errors.js';
-import { createExampleGateway, type GatewayToolResult } from '../src/gateway.js';
+import { createEkompletGateway, type GatewayToolResult } from '../src/gateway.js';
 import { BASE, gateway } from './helpers.js';
 
 const KEY = `tenant"a\\kEy-${'Q7'.repeat(10)}-ZZtop-0123456789`;
@@ -16,7 +16,7 @@ const originalEnv = { ...process.env };
 
 beforeEach(() => {
   for (const name of Object.keys(process.env)) {
-    if (name.startsWith('EXAMPLE_')) delete process.env[name];
+    if (name.startsWith('EKOMPLET_')) delete process.env[name];
   }
 });
 
@@ -63,27 +63,27 @@ const upstream: typeof fetch = async (input, init) => {
   const path = url.slice(BASE.length);
   if (init?.method === 'POST') return json({ id: 'new', echo: KEY, [KEY]: FRAGMENT }, 201);
   switch (path) {
-    case '/items/echo':
+    case '/api/v4/projects/ref/echo':
       return json({ name: KEY, fragment: FRAGMENT, [KEY]: 1, [`k ${FRAGMENT}`]: { deeper: [FRAGMENT, KEY] } });
-    case '/items/error':
+    case '/api/v4/projects/ref/error':
       return json({ message: `Rejected ${KEY}`, code: FRAGMENT, details: { [KEY]: FRAGMENT } }, 400);
-    case '/items/unauthorised':
+    case '/api/v4/projects/ref/unauthorised':
       return json({ code: FRAGMENT, error: FRAGMENT }, 401);
-    case '/items/big-error':
+    case '/api/v4/projects/ref/big-error':
       return new Response(`${' '.repeat(70_000)}${KEY}`, { status: 500, headers: { 'content-type': 'text/plain' } });
-    case '/items/big':
+    case '/api/v4/projects/ref/big':
       return new Response(`"${' '.repeat(2_000)}${KEY}"`, { status: 200, headers: { 'content-type': 'application/json' } });
-    case '/items/redirect':
+    case '/api/v4/projects/ref/redirect':
       return new Response(null, { status: 302, headers: { location: `https://elsewhere.test/${FRAGMENT}?k=${KEY}` } });
-    case '/items/network':
+    case '/api/v4/projects/ref/network':
       throw new TypeError(`fetch failed for ${KEY}`, { cause: Object.assign(new Error(`connect ${FRAGMENT}`), { code: FRAGMENT }) });
-    case '/items/combined':
+    case '/api/v4/invoices/801':
       return json({ name: 'ok' });
-    case '/items/combined/history':
+    case '/api/v4/invoicelines/invoiceIDs/801':
       return json({ message: `history rejected ${FRAGMENT}`, code: FRAGMENT }, 401);
-    case '/items/combined-redirect':
+    case '/api/v4/invoices/802':
       return json({ name: 'ok' });
-    case '/items/combined-redirect/history':
+    case '/api/v4/invoicelines/invoiceIDs/802':
       return new Response(null, { status: 307, headers: { location: `/${FRAGMENT}` } });
     default:
       return json({ message: `no stub ${KEY}` }, 404);
@@ -93,26 +93,26 @@ const upstream: typeof fetch = async (input, init) => {
 describe('the key never leaves an instance', () => {
   it('holds for every channel: results, errors, nested failures and audit records', async () => {
     const records: unknown[] = [];
-    const gw = createExampleGateway({
+    const gw = createEkompletGateway({
       apiKey: KEY,
-      baseUrl: BASE,
+      siteName: 'testsite', baseUrl: BASE,
       fetchImpl: upstream,
       maxAttempts: 1,
       maxResponseBytes: 1_000,
       policy: { enableWrites: true, audit: record => void records.push(record) },
     });
     const results: GatewayToolResult[] = [];
-    for (const itemId of ['echo', 'error', 'unauthorised', 'big-error', 'big', 'redirect', 'network', 'missing']) {
-      results.push(await gw.callTool('get_item', { itemId }, { caller: `caller ${KEY}`, requestId: FRAGMENT }));
+    for (const reference of ['echo', 'error', 'unauthorised', 'big-error', 'big', 'redirect', 'network', 'missing']) {
+      results.push(await gw.callTool('get_project', { reference }, { caller: `caller ${KEY}`, requestId: FRAGMENT }));
     }
-    const combined = await gw.callTool('get_item', { itemId: 'combined', includeHistory: true });
-    const redirected = await gw.callTool('get_item', { itemId: 'combined-redirect', includeHistory: true });
-    results.push(combined, redirected, await gw.callTool('create_item', { name: KEY }));
-    results.push(await gw.callTool(`get_item ${KEY}`, {}), await gw.callTool('get_item', { itemId: 'x', [KEY]: FRAGMENT }));
+    const combined = await gw.callTool('get_invoice', { invoiceId: 801, includeLines: true });
+    const redirected = await gw.callTool('get_invoice', { invoiceId: 802, includeLines: true });
+    results.push(combined, redirected, await gw.callTool('create_customer', { name: KEY }));
+    results.push(await gw.callTool(`get_project ${KEY}`, {}), await gw.callTool('get_project', { reference: 'x', [KEY]: FRAGMENT }));
 
     expect(results[0]?.isError).toBeUndefined();
-    expect(combined.structuredContent).toMatchObject({ history: { error: 'Example API request failed with HTTP 401' } });
-    expect(redirected.structuredContent).toMatchObject({ history: { error: 'Example API request failed.' } });
+    expect(combined.structuredContent).toMatchObject({ lines: { error: 'E-Komplet API request failed with HTTP 401' } });
+    expect(redirected.structuredContent).toMatchObject({ lines: { error: 'E-Komplet API request failed.' } });
     expect(records.length).toBeGreaterThan(10);
     // The whole key is gone from every result. The piece the upstream echoed in its data is passed on as it came.
     expect(holdsKey(results)).toBe(false);
@@ -129,12 +129,12 @@ describe('the key never leaves an instance', () => {
 
   it('holds for errors about the environment, with or without an instance', async () => {
     const answers: unknown[] = [];
-    for (const name of ['EXAMPLE_ENABLE_WRITES', 'EXAMPLE_DISABLED_TOOLS', 'EXAMPLE_TIMEOUT_MS', 'EXAMPLE_MAX_CONCURRENCY', 'EXAMPLE_MAX_RESPONSE_BYTES']) {
+    for (const name of ['EKOMPLET_ENABLE_WRITES', 'EKOMPLET_DISABLED_TOOLS', 'EKOMPLET_TIMEOUT_MS', 'EKOMPLET_MAX_CONCURRENCY', 'EKOMPLET_MAX_RESPONSE_BYTES']) {
       process.env[name] = KEY;
       try {
         // Without a host policy the environment applies: the bad value fails at creation or at the call.
-        const gw = createExampleGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: upstream });
-        answers.push(await gw.callTool('create_item', { name: 'x' }));
+        const gw = createEkompletGateway({ apiKey: KEY, siteName: 'testsite', baseUrl: BASE, fetchImpl: upstream });
+        answers.push(await gw.callTool('create_customer', { name: 'x' }));
       } catch (error) {
         answers.push((error as Error).message);
       }
@@ -159,8 +159,8 @@ describe('redactDeep', () => {
 
 describe('the data in the text block', () => {
   it('carries the redacted structured content as compact JSON after the summary', async () => {
-    const gw = createExampleGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: upstream, maxAttempts: 1 });
-    const result = await gw.callTool('get_item', { itemId: 'echo' });
+    const gw = createEkompletGateway({ apiKey: KEY, siteName: 'testsite', baseUrl: BASE, fetchImpl: upstream, maxAttempts: 1 });
+    const result = await gw.callTool('get_project', { reference: 'echo' });
     expect(result.isError).toBeUndefined();
     expect(result.content).toHaveLength(1);
     const [summary, data, ...rest] = result.content[0]!.text.split('\n\n');
@@ -174,16 +174,16 @@ describe('the data in the text block', () => {
   });
 
   it('gives a client that reads only the text the data', async () => {
-    const { gw } = gateway({ [`GET ${BASE}/items/7`]: { body: { id: '7', name: 'Testvare Blå' } } });
-    const result = await gw.callTool('get_item', { itemId: '7' });
+    const { gw } = gateway({ [`GET ${BASE}/api/v4/projects/ref/7`]: { body: { id: '7', name: 'Testvare Blå' } } });
+    const result = await gw.callTool('get_project', { reference: '7' });
     expect(result.isError, result.content[0]?.text).toBeUndefined();
     expect(result.content[0]!.text).toContain('"name":"Testvare Blå"');
     expect(result.content[0]!.text.endsWith(JSON.stringify(result.structuredContent))).toBe(true);
   });
 
   it('leaves error results with their text only', async () => {
-    const gw = createExampleGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: upstream, maxAttempts: 1 });
-    const result = await gw.callTool('get_item', { itemId: 'error' });
+    const gw = createEkompletGateway({ apiKey: KEY, siteName: 'testsite', baseUrl: BASE, fetchImpl: upstream, maxAttempts: 1 });
+    const result = await gw.callTool('get_project', { reference: 'error' });
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toBeUndefined();
     expect(result.content[0]!.text).not.toContain('\n\n{');

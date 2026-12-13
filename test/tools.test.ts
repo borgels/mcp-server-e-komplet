@@ -3,19 +3,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ajv } from 'ajv';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { UpstreamClient } from '../src/example/client.js';
+import type { UpstreamClient } from '../src/ekomplet/client.js';
 import { createServer, getDefaultClient } from '../src/server.js';
-import { createExampleGateway, exampleGatewayTools } from '../src/gateway.js';
-import { EXAMPLE_TOOLS, executeTool, validateStartupConfig } from '../src/tools/example.js';
+import { createEkompletGateway, ekompletGatewayTools } from '../src/gateway.js';
+import { EKOMPLET_TOOLS, executeTool, validateStartupConfig } from '../src/tools/ekomplet.js';
 import { BASE, auditLines, connect, gateway, makeClient, texts } from './helpers.js';
 
 const originalEnv = { ...process.env };
 let dir: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'example-mcp-'));
+  dir = mkdtempSync(join(tmpdir(), 'ekomplet-mcp-'));
   for (const name of Object.keys(process.env)) {
-    if (name.startsWith('EXAMPLE_')) {
+    if (name.startsWith('EKOMPLET_')) {
       delete process.env[name];
     }
   }
@@ -32,16 +32,16 @@ describe('MCP tool surface', () => {
   it('registers every tool with matching annotations', async () => {
     const { mcpClient } = await connect();
     const { tools } = await mcpClient.listTools();
-    expect(tools.map(t => t.name).sort()).toEqual(EXAMPLE_TOOLS.map(t => t.name).sort());
+    expect(tools.map(t => t.name).sort()).toEqual(EKOMPLET_TOOLS.map(t => t.name).sort());
     for (const tool of tools) {
-      const definition = EXAMPLE_TOOLS.find(t => t.name === tool.name);
+      const definition = EKOMPLET_TOOLS.find(t => t.name === tool.name);
       expect(tool.annotations).toEqual(definition?.annotations);
     }
   });
 
   it('runs the read tool and labels upstream content as data', async () => {
-    const { mcpClient, fetchImpl } = await connect({ [`GET ${BASE}/items/i1`]: { body: item } });
-    const result = await mcpClient.callTool({ name: 'example_get_item', arguments: { itemId: 'i1' } });
+    const { mcpClient, fetchImpl } = await connect({ [`GET ${BASE}/api/v4/projects/ref/i1`]: { body: item } });
+    const result = await mcpClient.callTool({ name: 'ekomplet_get_project', arguments: { reference: 'i1' } });
     expect(result.isError).toBeFalsy();
     const [json, note] = texts(result);
     expect(JSON.parse(json ?? '')).toEqual(item);
@@ -51,35 +51,35 @@ describe('MCP tool surface', () => {
 
   it('rejects unknown arguments and path traversal', async () => {
     const { mcpClient, fetchImpl } = await connect();
-    const extra = await mcpClient.callTool({ name: 'example_get_item', arguments: { itemId: 'i1', other: 1 } });
+    const extra = await mcpClient.callTool({ name: 'ekomplet_get_project', arguments: { reference: 'i1', other: 1 } });
     expect(extra.isError).toBe(true);
-    const traversal = await mcpClient.callTool({ name: 'example_get_item', arguments: { itemId: '..' } });
+    const traversal = await mcpClient.callTool({ name: 'ekomplet_get_project', arguments: { reference: '..' } });
     expect(traversal.isError).toBe(true);
-    expect(texts(traversal).join(' ')).toContain('Invalid itemId');
+    expect(texts(traversal).join(' ')).toContain('Invalid reference');
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('refuses the write tool unless writes are enabled, without calling upstream', async () => {
     const { mcpClient, fetchImpl } = await connect();
-    const result = await mcpClient.callTool({ name: 'example_create_item', arguments: { name: 'New' } });
+    const result = await mcpClient.callTool({ name: 'ekomplet_create_customer', arguments: { name: 'New' } });
     expect(result.isError).toBe(true);
-    expect(texts(result).join(' ')).toContain('EXAMPLE_ENABLE_WRITES');
+    expect(texts(result).join(' ')).toContain('EKOMPLET_ENABLE_WRITES');
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('runs the write tool when enabled and audits it', async () => {
-    process.env.EXAMPLE_ENABLE_WRITES = 'true';
-    process.env.EXAMPLE_AUDIT_LOG = join(dir, 'audit.jsonl');
-    const { mcpClient, fetchImpl } = await connect({ [`POST ${BASE}/items`]: { status: 201, body: item } });
+    process.env.EKOMPLET_ENABLE_WRITES = 'true';
+    process.env.EKOMPLET_AUDIT_LOG = join(dir, 'audit.jsonl');
+    const { mcpClient, fetchImpl } = await connect({ [`POST ${BASE}/api/v4/debtors`]: { status: 201, body: item } });
     const result = await mcpClient.callTool({
-      name: 'example_create_item',
+      name: 'ekomplet_create_customer',
       arguments: { name: 'First item', description: 'text' },
     });
     expect(result.isError).toBeFalsy();
     const init = fetchImpl.mock.calls[0]?.[1];
-    expect(JSON.parse(String(init?.body))).toEqual({ name: 'First item', description: 'text' });
+    expect(JSON.parse(String(init?.body))).toEqual([{ name: 'First item', description: 'text' }]);
 
-    const lines = auditLines(process.env.EXAMPLE_AUDIT_LOG);
+    const lines = auditLines(process.env.EKOMPLET_AUDIT_LOG);
     expect(lines.map(line => line.action)).toEqual(['start', 'finish']);
     expect(lines[0]?.requestId).toBe(lines[1]?.requestId);
     // Free text is hashed, never logged in clear text.
@@ -88,45 +88,47 @@ describe('MCP tool surface', () => {
   });
 
   it('refuses an unwritable audit log path at startup, but not per server instance', async () => {
-    process.env.EXAMPLE_AUDIT_LOG = join(dir, 'missing-dir', 'audit.jsonl');
-    expect(() => validateStartupConfig()).toThrow('EXAMPLE_AUDIT_LOG');
-    expect(() => createExampleGateway({ apiKey: 'tttt-gggg-wwww-vvvv-1', baseUrl: BASE })).toThrow('EXAMPLE_AUDIT_LOG');
+    process.env.EKOMPLET_AUDIT_LOG = join(dir, 'missing-dir', 'audit.jsonl');
+    expect(() => validateStartupConfig()).toThrow('EKOMPLET_AUDIT_LOG');
+    expect(() => createEkompletGateway({ apiKey: 'tttt-gggg-wwww-vvvv-1', siteName: 'testsite', baseUrl: BASE })).toThrow('EKOMPLET_AUDIT_LOG');
 
     // The HTTP transport creates a server per request: read tools keep working.
-    const { mcpClient } = await connect({ [`GET ${BASE}/items/i1`]: { body: item } });
-    const result = await mcpClient.callTool({ name: 'example_get_item', arguments: { itemId: 'i1' } });
+    const { mcpClient } = await connect({ [`GET ${BASE}/api/v4/projects/ref/i1`]: { body: item } });
+    const result = await mcpClient.callTool({ name: 'ekomplet_get_project', arguments: { reference: 'i1' } });
     expect(result.isError).toBeFalsy();
   });
 
   it('fails closed when the audit log cannot be written before a write', async () => {
-    process.env.EXAMPLE_ENABLE_WRITES = 'true';
-    const { mcpClient, fetchImpl } = await connect({ [`POST ${BASE}/items`]: { body: item } });
+    process.env.EKOMPLET_ENABLE_WRITES = 'true';
+    const { mcpClient, fetchImpl } = await connect({ [`POST ${BASE}/api/v4/debtors`]: { body: item } });
     // The log becomes unwritable after startup.
-    process.env.EXAMPLE_AUDIT_LOG = join(dir, 'missing-dir', 'audit.jsonl');
-    const result = await mcpClient.callTool({ name: 'example_create_item', arguments: { name: 'x' } });
+    process.env.EKOMPLET_AUDIT_LOG = join(dir, 'missing-dir', 'audit.jsonl');
+    const result = await mcpClient.callTool({ name: 'ekomplet_create_customer', arguments: { name: 'x' } });
     expect(result.isError).toBe(true);
     expect(texts(result).join(' ')).toContain('Audit log is not writable');
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('removes disabled tools and refuses unknown names', async () => {
-    process.env.EXAMPLE_DISABLED_TOOLS = 'create_item,create_items,set_item_prices';
+    process.env.EKOMPLET_DISABLED_TOOLS = EKOMPLET_TOOLS.map(tool => tool.name)
+      .filter(name => name !== 'ekomplet_get_project' && name !== 'ekomplet_get_invoice')
+      .join(',');
     const { mcpClient } = await connect();
     const { tools } = await mcpClient.listTools();
-    expect(tools.map(t => t.name)).toEqual(['example_get_item', 'example_get_invoice']);
+    expect(tools.map(t => t.name)).toEqual(['ekomplet_get_project', 'ekomplet_get_invoice']);
 
-    process.env.EXAMPLE_DISABLED_TOOLS = 'no_such_tool';
-    expect(() => createServer({ clientOptions: { apiKey: 'k' } })).toThrow('EXAMPLE_DISABLED_TOOLS');
+    process.env.EKOMPLET_DISABLED_TOOLS = 'no_such_tool';
+    expect(() => createServer({ clientOptions: { apiKey: 'k' } })).toThrow('EKOMPLET_DISABLED_TOOLS');
   });
 
   it('logs only a summary of upstream errors', async () => {
-    process.env.EXAMPLE_AUDIT_LOG = join(dir, 'audit.jsonl');
+    process.env.EKOMPLET_AUDIT_LOG = join(dir, 'audit.jsonl');
     const { mcpClient } = await connect({
-      [`GET ${BASE}/items/i1`]: { status: 400, body: { message: 'bad value: jane@vendor.test' } },
+      [`GET ${BASE}/api/v4/projects/ref/i1`]: { status: 400, body: { message: 'bad value: jane@vendor.test' } },
     });
-    const result = await mcpClient.callTool({ name: 'example_get_item', arguments: { itemId: 'i1' } });
+    const result = await mcpClient.callTool({ name: 'ekomplet_get_project', arguments: { reference: 'i1' } });
     expect(result.isError).toBe(true);
-    const lines = auditLines(process.env.EXAMPLE_AUDIT_LOG);
+    const lines = auditLines(process.env.EKOMPLET_AUDIT_LOG);
     expect(lines.at(-1)).toMatchObject({ action: 'error', httpStatus: 400 });
     expect(JSON.stringify(lines)).not.toContain('jane@');
   });
@@ -137,24 +139,24 @@ describe('write gate beyond annotations', () => {
     const fetchImpl = vi.fn(async () => new Response('{}', { headers: { 'content-type': 'application/json' } }));
     const client = makeClient(fetchImpl);
     const misannotated = {
-      ...EXAMPLE_TOOLS[0]!,
-      name: 'example_get_item',
+      ...EKOMPLET_TOOLS[0]!,
+      name: 'ekomplet_get_project',
       handler: async (c: UpstreamClient) => c.post('/items', { name: 'x' }),
     };
-    await expect(executeTool(misannotated, client, { itemId: 'i1' })).rejects.toThrow(/Read-only tool .* POST/);
+    await expect(executeTool(misannotated, client, { reference: 'i1' })).rejects.toThrow(/Read-only tool .* POST/);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('redacts error text centrally on the MCP path', async () => {
     // A handler that throws a raw, unredacted error.
-    const tool = EXAMPLE_TOOLS.find(t => t.name === 'example_get_item')!;
+    const tool = EKOMPLET_TOOLS.find(t => t.name === 'ekomplet_get_project')!;
     const original = tool.handler;
     tool.handler = async () => {
       throw new Error('failed: key test-api-key, header X-API-Key: other-secret, {"apiKey":"third-secret"}');
     };
     try {
       const { mcpClient } = await connect();
-      const result = await mcpClient.callTool({ name: 'example_get_item', arguments: { itemId: 'i1' } });
+      const result = await mcpClient.callTool({ name: 'ekomplet_get_project', arguments: { reference: 'i1' } });
       expect(result.isError).toBe(true);
       const text = texts(result).join(' ');
       expect(text).toContain('‹redacted›');
@@ -169,37 +171,37 @@ describe('write gate beyond annotations', () => {
 
 describe('gateway export', () => {
   it('exposes tools without the prefix and with valid JSON Schemas', () => {
-    expect(exampleGatewayTools.map(t => [t.name, t.riskLevel, t.enabledByDefault])).toEqual([
-      ['get_item', 'read', true],
-      ['get_invoice', 'read', true],
-      ['create_item', 'destructive', false],
-      ['create_items', 'destructive', false],
-      ['set_item_prices', 'destructive', false],
-    ]);
+    const rows = ekompletGatewayTools.map(t => [t.name, t.riskLevel, t.enabledByDefault]);
+    expect(rows).toContainEqual(['get_project', 'read', true]);
+    expect(rows).toContainEqual(['create_customer', 'write', false]);
+    expect(rows).toContainEqual(['update_project', 'destructive', false]);
+    expect(rows).toContainEqual(['delete_draft_invoices', 'destructive', false]);
+    expect(new Set(rows.map(row => row[0])).size).toBe(rows.length);
+    for (const tool of ekompletGatewayTools) expect(tool.name).toMatch(/^[a-z][a-z_]*$/);
     const ajv = new Ajv({ strict: true });
-    for (const tool of exampleGatewayTools) {
+    for (const tool of ekompletGatewayTools) {
       expect(() => ajv.compile(tool.inputSchema), tool.name).not.toThrow();
       if (tool.outputSchema) expect(() => ajv.compile(tool.outputSchema!), `${tool.name} output`).not.toThrow();
     }
   });
 
   it('validates input, applies the policy and records the caller', async () => {
-    process.env.EXAMPLE_AUDIT_LOG = join(dir, 'audit.jsonl');
-    const { gw, fetchImpl } = gateway({ [`GET ${BASE}/items/i1`]: { body: item } });
+    process.env.EKOMPLET_AUDIT_LOG = join(dir, 'audit.jsonl');
+    const { gw, fetchImpl } = gateway({ [`GET ${BASE}/api/v4/projects/ref/i1`]: { body: item } });
 
-    const ok = await gw.callTool('get_item', { itemId: 'i1' }, { caller: 'user@vendor.test', requestId: 'req-1' });
+    const ok = await gw.callTool('get_project', { reference: 'i1' }, { caller: 'user@vendor.test', requestId: 'req-1' });
     expect(ok.isError).toBeUndefined();
     expect(ok.structuredContent).toEqual(item);
 
-    const invalid = await gw.callTool('get_item', { itemId: 'i1', extra: true });
+    const invalid = await gw.callTool('get_project', { reference: 'i1', extra: true });
     expect(invalid.isError).toBe(true);
     const unknown = await gw.callTool('delete_everything', {});
     expect(unknown.isError).toBe(true);
-    const write = await gw.callTool('create_item', { name: 'x' });
+    const write = await gw.callTool('create_customer', { name: 'x' });
     expect(write.isError).toBe(true);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
 
-    const lines = auditLines(process.env.EXAMPLE_AUDIT_LOG);
+    const lines = auditLines(process.env.EKOMPLET_AUDIT_LOG);
     expect(lines[0]).toMatchObject({ requestId: 'req-1', caller: 'user@vendor.test', action: 'start' });
     expect(lines.map(line => line.action)).toEqual(['start', 'finish', 'rejected', 'rejected', 'policy_denied']);
   });

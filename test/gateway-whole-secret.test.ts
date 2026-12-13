@@ -4,7 +4,7 @@
 // each of its forms, is still removed, and audit records still have every piece of it redacted.
 import { describe, expect, it } from 'vitest';
 import { FRAGMENT_LENGTH, redactDeep, SecretRedactor } from '../src/errors.js';
-import { createExampleGateway } from '../src/gateway.js';
+import { createEkompletGateway } from '../src/gateway.js';
 import { BASE } from './helpers.js';
 
 /** Vendor-like keys that our own texts share nothing with. The second has a quote, a backslash and a slash. */
@@ -17,9 +17,9 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 function gatewayFor(apiKey: string, body: unknown, records?: unknown[]) {
-  return createExampleGateway({
+  return createEkompletGateway({
     apiKey,
-    baseUrl: BASE,
+    siteName: 'testsite', baseUrl: BASE,
     maxAttempts: 1,
     fetchImpl: async () => json(body),
     policy: { enableWrites: true, ...(records ? { audit: record => void records.push(record) } : {}) },
@@ -41,7 +41,7 @@ describe('an answer that holds a piece of the key', () => {
       [KEY.slice(3, 9)]: KEY.slice(10, 16),
       lines: pieces(KEY),
     };
-    const result = await gatewayFor(KEY, body).callTool('get_item', { itemId: 'i1' });
+    const result = await gatewayFor(KEY, body).callTool('get_project', { reference: 'i1' });
     expect(result.isError).toBeUndefined();
     expect(result.structuredContent).toEqual(body);
     expect(result.content[0]?.text.endsWith(JSON.stringify(body))).toBe(true);
@@ -54,17 +54,17 @@ describe('an answer that holds a piece of the key', () => {
     const values = [...alphabet].map(next => `${KEY.slice(0, 5)}${next}`);
     expect(values.filter(value => KEY.includes(value))).toHaveLength(1);
     const body = { id: 'i1', name: values.join(' '), values };
-    const result = await gatewayFor(KEY, body).callTool('get_item', { itemId: 'i1' });
+    const result = await gatewayFor(KEY, body).callTool('get_project', { reference: 'i1' });
     expect(result.isError).toBeUndefined();
     expect(result.structuredContent).toEqual(body);
-    expect(result).toEqual(await gatewayFor(OTHER_KEY, body).callTool('get_item', { itemId: 'i1' }));
+    expect(result).toEqual(await gatewayFor(OTHER_KEY, body).callTool('get_project', { reference: 'i1' }));
   });
 
   it('is not changed in an error text either: an unknown tool and an unknown field are named as they came', async () => {
     const piece = KEY.slice(4, 12);
     for (const call of [
       (gw: ReturnType<typeof gatewayFor>) => gw.callTool(`get_item_${piece}`, {}),
-      (gw: ReturnType<typeof gatewayFor>) => gw.callTool('get_item', { itemId: 'i1', [piece]: 1 }),
+      (gw: ReturnType<typeof gatewayFor>) => gw.callTool('get_project', { reference: 'i1', [piece]: 1 }),
     ]) {
       const result = await call(gatewayFor(KEY, {}));
       expect(result.isError).toBe(true);
@@ -81,16 +81,16 @@ describe('the whole key', () => {
       const escaped = JSON.stringify(key).slice(1, -1);
       const body = {
         raw: `before ${key} after`,
-        url: `https://shop.example/?k=${encoded}`,
+        url: `https://shop.ekomplet/?k=${encoded}`,
         json: JSON.stringify({ k: key }),
         [key]: 1,
         deeper: [{ value: key }],
       };
-      const result = await gatewayFor(key, body).callTool('get_item', { itemId: 'i1' });
+      const result = await gatewayFor(key, body).callTool('get_project', { reference: 'i1' });
       expect(result.isError).toBeUndefined();
       expect(result.structuredContent).toEqual({
         raw: `before ${MARKER} after`,
-        url: `https://shop.example/?k=${MARKER}`,
+        url: `https://shop.ekomplet/?k=${MARKER}`,
         json: `{"k":"${MARKER}"}`,
         [MARKER]: 1,
         deeper: [{ value: MARKER }],
@@ -101,7 +101,7 @@ describe('the whole key', () => {
   });
 
   it('is still removed from an error text', async () => {
-    const result = await gatewayFor(KEY, {}).callTool(`get_item ${KEY}`, {});
+    const result = await gatewayFor(KEY, {}).callTool(`get_project ${KEY}`, {});
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain(MARKER);
     expect(JSON.stringify(result)).not.toContain(KEY);
@@ -113,7 +113,7 @@ describe('audit records', () => {
     const records: unknown[] = [];
     const piece = KEY.slice(4, 12);
     const gw = gatewayFor(KEY, { id: 'i1' }, records);
-    await gw.callTool('get_item', { itemId: 'i1' }, { caller: `person ${piece}`, requestId: 'r1' });
+    await gw.callTool('get_project', { reference: 'i1' }, { caller: `person ${piece}`, requestId: 'r1' });
     await gw.callTool(`get_item_${piece}`, {}, { caller: 'person-1', requestId: 'r2' });
     expect(records.length).toBeGreaterThan(2);
     const written = JSON.stringify(records);
