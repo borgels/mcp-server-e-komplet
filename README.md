@@ -33,26 +33,29 @@ Lists are read one page at a time (`page`, `pageSize` up to 1,000) and most take
 | `ekomplet_get_project_notes` | A project's notes, with who wrote them and whether employees can see them. |
 | `ekomplet_get_project_budget` | A project's budget (cost and sales, salary and sales budget lines) and its latest expected values (forventede værdier), optionally with the history of the expected values. |
 | `ekomplet_get_project_economy` | One project's economy in a fixed form: budget hours against registered hours (and how many are not billed yet), expected turnover, purchases and labour, cost and sales budget, coverage (dækningsgrad), and how many invoices, purchase invoices and worksheets it has. |
+| `ekomplet_find_projects_over_budget` | Open projects whose registered hours have reached a share of their budget hours (default 100 %), most over first: for "which projects are over the hours?". |
 | `ekomplet_get_project_documentation` | The project's documentation as one file (base64), as E-Komplet gives it. |
 | `ekomplet_list_deleted` | Projects or hour registrations deleted in E-Komplet in a period: for keeping a report or another system in step. |
 | `ekomplet_list_worksheets` | Worksheets (arbejdssedler: the jobs and service visits on projects), one page at a time, with status, employee, work address and contact. |
 | `ekomplet_get_worksheet` | One worksheet, optionally with its secondary statuses (the yes/no marks the site has set up). |
-| `ekomplet_list_my_worksheets` | The person's own worksheets: those where they are the employee, in a period (default this year). |
+| `ekomplet_list_my_worksheets` | The person's own worksheets: those where they are the employee, in a period (default this calendar year, not the financial year; for a financial year give its dates from ekomplet_list_setup financial_years). |
 | `ekomplet_list_calendar_events` | Calendar events (planned visits and appointments) in a period, one page at a time, or one event by id. |
-| `ekomplet_list_hours` | Hour registrations in a period (default this year), one page at a time: employee, project, category, hours, approval, cost codes and costs. |
+| `ekomplet_list_hours` | Hour registrations in a period (default this calendar year, not the financial year; for a financial year give its dates from ekomplet_list_setup financial_years), one page at a time: employee, project, category, hours, approval, cost codes and costs. |
 | `ekomplet_get_hours` | Hour registrations by id (up to 200), or by free text in a period. |
 | `ekomplet_summarize_hours` | Hours in a period added up per employee or per project, largest first, with how many are not approved yet. |
-| `ekomplet_find_missing_hours` | Employees in planning (or in the week overview) who registered fewer hours than a minimum in a period, fewest first: for "who has not handed in their hours for week 48?". |
-| `ekomplet_list_my_hours` | The person's own hour registrations in a period, added up per project. |
+| `ekomplet_find_missing_hours` | Employees in planning (or in the week overview) whose registered hours in a period are under a minimum, fewest first: for "who has not handed in their hours for week 48?". |
+| `ekomplet_list_my_hours` | The person's own hour registrations in a period: each registration (id, day, project, hours, note, approved) and the sum per project. |
 | `ekomplet_list_employees` | Employees (montører and others) with number, contact, position, start and end date, and whether they are in planning; or one by id. |
 | `ekomplet_list_customers` | Customers (debitorer), one page at a time; or one by id or by customer number. |
 | `ekomplet_list_suppliers` | Suppliers (kreditorer, also wholesalers and subcontractors), one page at a time with free text; or one by id. |
 | `ekomplet_list_contacts` | Contact people: of a customer, a project or a worksheet, one by id, or all. |
 | `ekomplet_list_addresses` | Addresses: of a customer, a supplier, a project or a worksheet, one by id, or all. |
 | `ekomplet_list_invoices` | Sales invoices, credit notes, on-account (aconto) and final invoices, drafts (fakturagrundlag) included, one page at a time: amounts, due date, payment status (Ikke betalt, Delvist betalt, Betalt), overdue, reminders and the project. |
+| `ekomplet_find_overdue_invoices` | Booked sales invoices that are due and not paid in full, per customer, largest amount first, with days overdue and the latest reminder: for "who owes us money?". |
 | `ekomplet_get_invoice` | One sales invoice by id, optionally with its lines. |
 | `ekomplet_list_invoice_lines` | Sales invoice lines: of some invoices, in a period, or one line by id. |
 | `ekomplet_list_offers` | Offers (tilbud), one page at a time, optionally with E-Komplet's totals. |
+| `ekomplet_find_offers_to_follow_up` | Open offers (not won, still active) whose follow-up date has come, or that run out within some days, earliest first: for "which offers should I call about this week?". |
 | `ekomplet_get_offer` | One offer by id, optionally with its lines and texts. |
 | `ekomplet_get_offer_pdf` | The offer as the PDF E-Komplet makes of it (base64). |
 | `ekomplet_list_offer_lines` | Offer lines: of one offer, in a period, filtered on one field, or one line by id. |
@@ -60,7 +63,7 @@ Lists are read one page at a time (`page`, `pageSize` up to 1,000) and most take
 | `ekomplet_list_offer_texts` | The title, description and note of offers: of one offer, in a period, or filtered on one field. |
 | `ekomplet_list_purchase_invoices` | Purchase invoices (købsfakturaer from wholesalers and subcontractors), one page at a time; or one by id. |
 | `ekomplet_list_purchase_invoice_lines` | Purchase invoice lines (the items bought, with prices and projects), one page at a time, filtered on one field. |
-| `ekomplet_list_accounts` | The chart of accounts (finanskonti) with balances on a date, optionally with sub-accounts; or one account by id. |
+| `ekomplet_list_accounts` | The chart of accounts (finanskonti) with balances on a date, optionally with sub-accounts; one account by its number (kontonummer) on a date; or one account by id (its current balance). |
 | `ekomplet_list_ledger_entries` | Ledger entries (finansposteringer) in a period, one page at a time. |
 | `ekomplet_list_budgets` | The financial budgets (per account and period, with department, carrier and purpose), one page at a time; or one by id. |
 | `ekomplet_list_subscriptions` | Subscriptions (abonnementer: service agreements invoiced on a schedule), optionally for one customer; or one by id. |
@@ -81,25 +84,26 @@ Lists are read one page at a time (`page`, `pageSize` up to 1,000) and most take
 | `ekomplet_update_worksheets` *(write, batch)* | Change up to 100 worksheets: employee, date, status (not started, in progress, partially completed), description, address, contact or cost code. |
 | `ekomplet_set_worksheet_statuses` *(write, batch)* | Set secondary statuses (yes/no marks) on worksheets. |
 | `ekomplet_register_hours` *(write, batch)* | Register up to 200 hour registrations for employees on projects, for example a week of hours. |
-| `ekomplet_update_hours` *(write, batch)* | Correct up to 200 existing hour registrations by id: E-Komplet writes the registration as sent, so give all its fields. |
+| `ekomplet_update_hours` *(write, batch)* | Correct up to 200 existing hour registrations by id. |
 | `ekomplet_register_my_hours` *(write, batch)* | Register the person's own hours on projects (up to 50 rows), as their own employee in E-Komplet, found by their email. |
+| `ekomplet_update_my_hours` *(write, batch)* | Correct the person's own hour registrations (up to 50) by id, from ekomplet_list_my_hours: hours, day, project, note or cost code. |
 | `ekomplet_create_employee` *(write)* | Create an employee (montør or other) with number, name, start date and contact details. |
 | `ekomplet_update_employee` *(write)* | Change an employee's number, name, dates, contact details, position or planning marks. |
 | `ekomplet_create_customer` *(write)* | Create a customer (debitor) with name, CVR, EAN, contact details, payment terms and address. |
 | `ekomplet_create_supplier` *(write)* | Create a supplier (kreditor): name, CVR, contact details, payment terms, address, and whether it is a subcontractor. |
 | `ekomplet_save_contact` *(write)* | Create a contact person on a customer or a supplier, or change one by id. |
 | `ekomplet_create_project_invoice` *(write)* | Create a draft sales invoice (fakturagrundlag) for a project by its project number, from what is ready to invoice. |
-| `ekomplet_update_invoice_texts` *(write)* | Change the texts on a sales invoice: work description, project description, billing note and work notes. |
+| `ekomplet_update_invoice_texts` *(write)* | Change the texts on a draft sales invoice (fakturagrundlag): work description, project description, billing note and work notes. |
 | `ekomplet_set_invoice_requisition_number` *(write)* | Set or clear the requisition number (rekvisitionsnummer) on a draft invoice; E-Komplet changes it only on a draft. |
 | `ekomplet_add_invoice_lines` *(write, batch)* | Add up to 200 lines to draft invoices (fakturagrundlag). |
-| `ekomplet_update_invoice_lines` *(write, batch)* | Change up to 200 lines of draft invoices; E-Komplet writes the line as sent, so give all its fields. |
+| `ekomplet_update_invoice_lines` *(write, batch)* | Change up to 200 lines of draft invoices (fakturagrundlag). |
 | `ekomplet_delete_invoice_lines` *(write, batch)* | Delete up to 100 lines of draft invoices. |
 | `ekomplet_delete_draft_invoices` *(write, batch)* | Delete up to 50 draft invoices (fakturagrundlag). |
 | `ekomplet_create_offer` *(write)* | Create an offer (tilbud) for a customer or a quick customer, as the offer editor does: the number comes from the site's series unless given, and price group, profit group and payment terms follow the customer. |
 | `ekomplet_update_offer` *(write)* | Change an offer that is still open; only the fields given change, and an empty text clears it. |
 | `ekomplet_update_offer_texts` *(write, batch)* | Set the title, description and note on up to 100 offers; an empty text clears it. |
 | `ekomplet_add_offer_lines` *(write, batch)* | Add up to 200 lines to offers: work, items, standard items, subcontracts, free text, headers, blank lines and subtotals. |
-| `ekomplet_update_offer_lines` *(write, batch)* | Replace up to 200 offer lines by id: E-Komplet writes every field but the position as sent, so give the whole line. |
+| `ekomplet_update_offer_lines` *(write, batch)* | Change up to 200 offer lines by id. |
 | `ekomplet_save_budget` *(write)* | Create a financial budget for an account and a period, or change one by id: amount, account, department, carrier and purpose. |
 | `ekomplet_save_dimension` *(write)* | Create a department, carrier (bærer) or purpose (formål), or change or deactivate one by id. |
 | `ekomplet_create_cost_codes` *(write)* | Create cost codes (arter), sum cost codes (sumarter) or a cost code template. |
@@ -110,6 +114,8 @@ Lists are read one page at a time (`page`, `pageSize` up to 1,000) and most take
 
 - **Drafts only.** A sales invoice or an invoice line is deleted or changed only while the invoice is a draft (fakturagrundlag): the server reads the invoice just before and sends nothing for one that is booked or sent.
 - **No bank details.** `create_supplier` has no bank fields (IBAN, account, payment type): who receives money is never chosen through this server. No tool moves money.
+- **A change keeps what it does not name.** An hour registration, an invoice line, an offer line and a project budget are read just before a change, and only the fields given change.
+- **The person's own hours.** `register_my_hours` takes no hour rate, and `update_my_hours` changes only the person's own registrations that are not approved yet.
 - **Salary stays as it is.** `update_employee` reads the employee first and keeps salary, user and planning fields; it cannot change them.
 - **Errors in a 200 answer.** E-Komplet often answers HTTP 200 with `hasErrors`. A call where nothing was done is an error; one where part was done says so. The vendor's text is never passed on.
 

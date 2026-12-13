@@ -126,3 +126,106 @@ describe('suppliers and money', () => {
     expect(ekompletToolCatalog.find(e => e.name === 'change_user_roles')?.functions).toEqual(['user.assign_role', 'user.grant_admin']);
   });
 });
+
+describe('a change keeps what it does not name', () => {
+  it('reads an hour registration and changes only the hours', async () => {
+    const { gw, fetchImpl } = gateway(url =>
+      url.pathname.endsWith('/fitterhours/query')
+        ? { data: { data: [{ id: 9, fitterID: 4, projectID: 1, categoryID: 2, hours: 7.5, hourRate: 450, note: 'Tavle', date: '2026-11-23T00:00:00' }] } }
+        : { data: [{ fitterHourID: 9 }] },
+    );
+    const result = await gw.callTool('update_hours', { items: [{ hourId: 9, hours: 6 }] });
+    expect(result.structuredContent).toMatchObject({ ok: 1 });
+    const post = fetchImpl.mock.calls.find(c => (c[1] as RequestInit).method === 'POST' && String(c[0]).endsWith('/fitterhours'));
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual([
+      { fitterHourID: 9, date: '2026-11-23T00:00:00', fitterID: 4, projectID: 1, fitterCategoryID: 2, count: 6, hourRate: 450, note: 'Tavle' },
+    ]);
+  });
+
+  it('corrects only the person’s own registration, and not an approved one', async () => {
+    const fitters = { data: [{ id: 4, email: EMAIL }] };
+    const hour = (fitterID: number, approvedDate?: string) => ({ data: { data: [{ id: 9, fitterID, projectID: 1, hours: 7.5, approvedDate }] } });
+    for (const [answer, ok] of [[hour(5), 0], [hour(4, '2026-11-30T00:00:00'), 0], [hour(4), 1]] as const) {
+      const { gw, calls } = gateway(url => (url.pathname.endsWith('/fitters') ? fitters : url.pathname.endsWith('/query') ? answer : { data: [{}] }));
+      const result = await gw.callTool('update_my_hours', { items: [{ hourId: 9, hours: 6 }] }, { actAs: { email: EMAIL } });
+      expect(result.structuredContent).toMatchObject({ ok });
+      expect(calls().includes('POST /api/v4/fitterhours')).toBe(ok === 1);
+    }
+  });
+
+  it('changes an invoice line only on its own draft invoice', async () => {
+    const line = { data: [{ id: 7, invoiceID: 5, itemName: 'Montage', amount: 2, unitPrice: 650, cost: 300 }] };
+    const other = gateway(url => (url.pathname.endsWith('/invoicelines/7') ? line : { data: [{ id: 6, isDraft: true }] }));
+    const refused = await other.gw.callTool('update_invoice_lines', { items: [{ lineId: 7, invoiceId: 6, quantity: 3 }] });
+    expect(refused.structuredContent).toMatchObject({ failed: 1 });
+    expect(other.calls()).not.toContain('PUT /api/v4/invoiceLines');
+
+    const { gw, fetchImpl } = gateway(url =>
+      url.pathname.endsWith('/invoicelines/7') ? line : url.pathname.endsWith('/invoices/5') ? { data: [{ id: 5, isDraft: true }] } : { data: [{}] },
+    );
+    const result = await gw.callTool('update_invoice_lines', { items: [{ lineId: 7, quantity: 3 }] });
+    expect(result.structuredContent).toMatchObject({ ok: 1 });
+    const put = fetchImpl.mock.calls.find(c => (c[1] as RequestInit).method === 'PUT');
+    expect(JSON.parse(String(put?.[1]?.body))).toEqual([{ itemID: 7, invoiceId: 5, name: 'Montage', unitCount: 3, salePrice: 650, cost: 300 }]);
+  });
+
+  it('changes the texts only on a draft invoice', async () => {
+    const { gw, calls } = gateway(() => ({ data: [{ id: 5, isDraft: false }] }));
+    const result = await gw.callTool('update_invoice_texts', { invoiceId: 5, billingNote: 'Aftalt pris' });
+    expect(result.isError).toBe(true);
+    expect(calls()).toEqual(['GET /api/v4/invoices/5']);
+  });
+
+  it('keeps the rest of a project budget', async () => {
+    const { gw, fetchImpl } = gateway(url =>
+      url.pathname.endsWith('/projects/budgets/1')
+        ? { successObjects: [{ projectBudget: { projectBudgetID: 17, projectBudgetCostResponseDTO: { materials: 1000, fitterHoursTotal: 40 }, projectBudgetSalesResponseDTO: { total: 9000, materials: 2000 } } }] }
+        : { successObjects: [{}] },
+    );
+    await gw.callTool('update_project_budget', { projectId: 1, salesMaterials: 2500 });
+    const put = fetchImpl.mock.calls.find(c => (c[1] as RequestInit).method === 'PUT');
+    expect(JSON.parse(String(put?.[1]?.body))).toEqual({ id: 17, projectID: 1, materialCosts: 1000, totalFitterHours: 40, salesMaterials: 2500 });
+  });
+});
+
+describe('the overviews', () => {
+  it('finds overdue invoices per customer, without drafts, paid ones and credit notes', async () => {
+    const past = '2020-01-10T00:00:00';
+    const { gw } = gateway(() => ({
+      data: [
+        { id: 1, customerID: 3, customerName: 'Demobyg ApS', isDraft: false, remainingAmount: 1000, dueDate: past, appendixNumber: 1042 },
+        { id: 2, customerID: 3, customerName: 'Demobyg ApS', isDraft: false, remainingAmount: 500, dueDate: '2020-02-10T00:00:00' },
+        { id: 3, customerID: 4, isDraft: true, remainingAmount: 9000, dueDate: past },
+        { id: 4, customerID: 4, isDraft: false, remainingAmount: 0, dueDate: past },
+        { id: 5, customerID: 4, isDraft: false, remainingAmount: -200, dueDate: past },
+      ],
+    }));
+    const result = await gw.callTool('find_overdue_invoices', {});
+    expect(result.structuredContent).toMatchObject({ totalRemaining: 1500, invoiceCount: 2, customers: [{ customerId: '3', remaining: 1500, oldestDueDate: '2020-01-10' }] });
+  });
+
+  it('finds open projects over their budget hours', async () => {
+    const { gw, fetchImpl } = gateway(() => ({
+      data: [
+        { projectID: 1, reference: '2314', projectBudget: { projectBudgetCostResponseDTO: { fitterHoursTotal: 40 } }, fitterHours: [{ hourSpent: 30 }, { hourSpent: 15 }] },
+        { projectID: 2, projectBudget: { projectBudgetCostResponseDTO: { fitterHoursTotal: 40 } }, fitterHours: [{ hourSpent: 10 }] },
+        { projectID: 3, fitterHours: [{ hourSpent: 10 }] },
+      ],
+    }));
+    const result = await gw.callTool('find_projects_over_budget', {});
+    expect(result.structuredContent).toMatchObject({ projects: [{ projectId: '1', registeredHours: 45, overBudget: 5 }], projectsRead: 3, withoutBudget: 1 });
+    expect(String(fetchImpl.mock.calls[0]?.[0])).toContain('includeFitterHours=true');
+  });
+
+  it('finds offers to follow up', async () => {
+    const { gw } = gateway(() => ({
+      data: [
+        { id: 1, offerNumber: 'T-1', followUpDate: '2020-01-01T00:00:00', active: true },
+        { id: 2, followUpDate: '2020-01-01T00:00:00', isWon: true },
+        { id: 3, followUpDate: '2999-01-01T00:00:00' },
+      ],
+    }));
+    const result = await gw.callTool('find_offers_to_follow_up', {});
+    expect(result.structuredContent).toMatchObject({ offers: [{ offerId: '1', reason: 'follow_up' }] });
+  });
+});

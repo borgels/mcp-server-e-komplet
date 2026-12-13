@@ -193,6 +193,7 @@ const SAMPLES: Record<string, Sample> = {
   get_project_budget: { input: { projectId: 1, includeHistory: true } },
   get_project_economy: { input: { projectId: 1 } },
   get_project_documentation: { input: { projectId: 1 } },
+  find_projects_over_budget: { input: { thresholdPercent: 80 } },
   list_deleted: { input: { kind: 'projects' } },
   list_worksheets: { input: { fromDate: '2026-11-01' } },
   get_worksheet: { input: { worksheetId: 3, includeStatuses: true } },
@@ -210,6 +211,8 @@ const SAMPLES: Record<string, Sample> = {
   list_addresses: { input: { supplierId: 8 } },
   list_invoices: { input: { filter: { field: 'Status', value: 'Ikke betalt' } } },
   get_invoice: { input: { invoiceId: 5, includeLines: true }, vars: { invoiceIds: 5 } },
+  find_overdue_invoices: { input: {} },
+  find_offers_to_follow_up: { input: { expiresWithinDays: 14 } },
   list_invoice_lines: { input: { invoiceIds: [5] } },
   list_offers: { input: { includeTotals: true } },
   get_offer: { input: { offerId: 2, includeLines: true } },
@@ -235,12 +238,13 @@ const SAMPLES: Record<string, Sample> = {
   add_project_items: { input: { projectId: 1, items: [{ description: 'Kabel', quantity: 10 }] } },
   upload_project_document: { input: { projectId: 1, fileName: 'foto.jpg', mimeType: 'image/jpeg', fileBase64: 'AAAA' } },
   add_project_budget: { input: { projectId: 1, cost: { materials: 1000 } } },
-  update_project_budget: { input: { projectId: 1, budgetId: 17, materialCosts: 1200 } },
+  update_project_budget: { input: { projectId: 1, materialCosts: 1200 } },
   create_worksheets: { input: { items: [{ projectId: 1, employeeId: 4 }] } },
   update_worksheets: { input: { items: [{ worksheetId: 3, status: 'in_progress' }] } },
   set_worksheet_statuses: { input: { items: [{ statusValueId: 18, templateId: 19, value: true }] } },
   register_hours: { input: { items: [hourRow] } },
-  update_hours: { input: { items: [{ hourId: 9, ...hourRow }] } },
+  update_hours: { input: { items: [{ hourId: 9, hours: 6 }] } },
+  update_my_hours: { input: { items: [{ hourId: 9, hours: 6 }] }, actAs: true },
   register_my_hours: { input: { items: [{ projectId: 1, date: '2026-11-23', hours: 7.5 }] }, actAs: true },
   create_employee: { input: { employeeNumber: '42', name: 'Ole Montør', startDate: '2026-12-01' } },
   update_employee: { input: { employeeId: 4, employeeNumber: '42', name: 'Ole Montør', startDate: '2026-12-01' } },
@@ -251,14 +255,14 @@ const SAMPLES: Record<string, Sample> = {
   update_invoice_texts: { input: { invoiceId: 5, billingNote: 'Aftalt pris' } },
   set_invoice_requisition_number: { input: { invoiceId: 5, requisitionNumber: 'R-1' } },
   add_invoice_lines: { input: { items: [invoiceLine] } },
-  update_invoice_lines: { input: { items: [{ lineId: 7, ...invoiceLine }] } },
+  update_invoice_lines: { input: { items: [{ lineId: 7, quantity: 3 }] }, vars: { invoiceId: 5 } },
   delete_invoice_lines: { input: { items: [{ lineId: 7 }] }, vars: { invoiceId: 5 } },
   delete_draft_invoices: { input: { items: [{ invoiceId: 5 }] } },
   create_offer: { input: { customerId: 3, title: 'Ny varmepumpe' } },
   update_offer: { input: { offerId: 2, followUpDate: '2026-12-20' } },
   update_offer_texts: { input: { items: [{ offerId: 2, note: 'Ring torsdag' }] } },
   add_offer_lines: { input: { items: [offerLine] } },
-  update_offer_lines: { input: { items: [{ lineId: 11, ...offerLine }] } },
+  update_offer_lines: { input: { items: [{ lineId: 11, quantity: 12 }] } },
   save_budget: { input: { startDate: '2027-01-01', endDate: '2027-12-31', amount: 100000, accountId: 13 } },
   save_dimension: { input: { kind: 'department', name: 'Aarhus' } },
   create_cost_codes: { input: { kind: 'cost_code', name: 'El' } },
@@ -274,6 +278,10 @@ function sampleReply(path: string): unknown {
   if (tail === '/api/v4/invoices/5') return { data: [{ id: 5, isDraft: true }], total: 1 };
   if (tail === '/api/v4/invoicelines/7') return { data: [{ id: 7, invoiceID: 5 }], total: 1 };
   if (tail === '/api/v4/projects/search') return { data: [{ projectID: 1, fitterHours: [] }], total: 1 };
+  if (tail === '/api/v4/fitterhours/query') return { data: { data: [{ id: 9, fitterID: 4, projectID: 1, hours: 7.5, date: '2026-11-23T00:00:00' }] } };
+  if (tail === '/api/v4/invoicelines/7') return { data: [{ id: 7, invoiceID: 5, itemName: 'Montage', amount: 2, unitPrice: 650 }], total: 1 };
+  if (tail === '/api/v4/offers/lines/11') return { data: [{ id: 11, offerID: 2, unitCount: 10, salesPrice: 12.5 }] };
+  if (tail === '/api/v4/projects/budgets/1') return { successObjects: [{ projectBudget: { projectBudgetID: 17, projectBudgetCostResponseDTO: { materials: 1000 } } }] };
   return { data: [], hasErrors: false };
 }
 

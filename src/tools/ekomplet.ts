@@ -31,10 +31,12 @@ import {
   filterSchema,
   guidSchema,
   intId,
+  listAll,
   listQuery,
   longText,
   money,
   myFitterId,
+  num,
   P,
   pageShape,
   periodShape,
@@ -44,6 +46,7 @@ import {
   seg,
   sendRows,
   shortText,
+  text,
   uniqueBy,
   writeAnswer,
 } from '../ekomplet/api.js';
@@ -57,6 +60,22 @@ import {
   projectEconomy,
   projectEconomyShape,
 } from '../ekomplet/economy.js';
+import {
+  currentHour,
+  currentInvoiceLine,
+  currentOfferLine,
+  currentProjectBudget,
+  mergedHourBody,
+  mergedOfferLine,
+  myHours,
+  myHoursShape,
+  offersToFollowUp,
+  offersToFollowUpShape,
+  overdueInvoices,
+  overdueInvoicesShape,
+  projectsOverBudget,
+  projectsOverBudgetShape,
+} from '../ekomplet/current.js';
 
 type ToolAnnotations = typeof READ_TOOL_ANNOTATIONS | typeof WRITE_TOOL_ANNOTATIONS | typeof CREATE_TOOL_ANNOTATIONS;
 
@@ -236,7 +255,14 @@ function hourBody(row: HourRow, fitterHourId?: number) {
   });
 }
 
-const myHourRow = hourRow.omit({ employeeId: true });
+const myHourRow = z.strictObject({
+  projectId: id('project'),
+  date: dateSchema.describe('The day of the work (YYYY-MM-DD).'),
+  hours: z.number().finite().min(0.25).max(24).describe('Hours, for example 7.5. To correct a registration, use ekomplet_update_my_hours.'),
+  employeeCategoryId: intId.optional().describe('The employee category (montørkategori), when the site uses several.'),
+  note: longText(1000).optional(),
+  projectCostCodeId: intId.optional().describe('The cost code (art) on the project, when the hours go to one.'),
+});
 
 const worksheetRow = z.strictObject({
   projectId: id('project'),
@@ -389,7 +415,7 @@ const offerLineFields = {
   insertAtTop: z.boolean().optional(),
 };
 const offerLineRow = z.strictObject(offerLineFields);
-const offerLineUpdateRow = z.strictObject({ lineId: id('offer line'), ...offerLineFields });
+const offerLineUpdateRow = z.strictObject({ lineId: id('offer line'), ...z.strictObject(offerLineFields).partial().shape });
 type OfferLineRow = z.infer<typeof offerLineRow>;
 
 /** E-Komplet's own numbers for calculateBy (price, profit, coverage); its enum has more values for its editor. */
@@ -444,7 +470,43 @@ const invoiceLineFields = {
   orderDate: dateSchema.optional(),
 };
 const invoiceLineRow = z.strictObject(invoiceLineFields);
-const invoiceLineUpdateRow = z.strictObject({ lineId: id('invoice line'), ...invoiceLineFields });
+const invoiceLineUpdateRow = z.strictObject({
+  lineId: id('invoice line'),
+  ...z.strictObject(invoiceLineFields).partial().shape,
+});
+type InvoiceLineUpdateRow = z.infer<typeof invoiceLineUpdateRow>;
+
+/**
+ * An invoice line for a write: the line as E-Komplet has it now, with the given fields on top. The line's own invoice
+ * is used, and a row naming another invoice is refused. A discount on the line is kept only when it is given again:
+ * E-Komplet's answer does not say which of its discount fields the write takes.
+ */
+function mergedInvoiceLineBody(current: Record<string, unknown>, row: InvoiceLineUpdateRow) {
+  const invoiceId = num(current.invoiceID) as number;
+  if (row.invoiceId !== undefined && row.invoiceId !== invoiceId) {
+    throw new BatchRowNotSentError('Not sent: that line belongs to another invoice than the one given.');
+  }
+  const discount = (num(current.discount) ?? 0) !== 0 || (num(current.itemDiscount) ?? 0) !== 0;
+  if (discount && row.saleDiscount === undefined) {
+    throw new BatchRowNotSentError('Not sent: the line has a discount; give saleDiscount as well, so it is not lost.');
+  }
+  return compact({
+    itemID: row.lineId,
+    invoiceId,
+    name: row.name ?? text(current.itemName) ?? undefined,
+    unitCount: row.quantity ?? num(current.amount) ?? undefined,
+    salePrice: row.salesPrice ?? num(current.unitPrice) ?? undefined,
+    saleDiscount: row.saleDiscount,
+    cost: row.cost ?? num(current.cost) ?? undefined,
+    unitId: row.unitId ?? num(current.unitID) ?? undefined,
+    itemNumber: row.itemNumber ?? text(current.itemCode) ?? undefined,
+    ean: row.ean,
+    vatTypeId: row.vatTypeId,
+    financialAccountId: row.financialAccountId ?? num(current.financialAccountID) ?? undefined,
+    ordering: row.ordering,
+    orderDate: dateTime(row.orderDate) ?? text(current.date) ?? undefined,
+  });
+}
 type InvoiceLineRow = z.infer<typeof invoiceLineRow>;
 
 function invoiceLineBody(row: InvoiceLineRow, lineId?: number) {
@@ -636,6 +698,19 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     functions: [],
     handler: async (client, input) => projectEconomy(client, input),
   }),
+  t('find_projects_over_budget', 'Find Projects Over Budget', {
+    description:
+      'Open projects whose registered hours have reached a share of their budget hours (default 100 %), most over first: for "which projects are over the hours?". Projects without budget hours are counted but not listed. Reads up to 20,000 open projects with their hours.',
+    inputShape: {
+      thresholdPercent: z.number().min(1).max(1000).optional().describe('For example 80 for projects that have used 80 % of their hours. Default 100.'),
+      responsible: shortText(200).optional().describe("Part of the project manager's name, to see only theirs."),
+    },
+    outputShape: projectsOverBudgetShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/projects`)],
+    functions: [],
+    handler: async (client, input) => projectsOverBudget(client, input),
+  }),
   t('get_project_documentation', 'Get Project Documentation', {
     description: `The project's documentation as one file (base64), as E-Komplet gives it. At most ${FILE_LIMIT_BYTES / 1024 / 1024} MB.`,
     inputShape: { projectId: id('project') },
@@ -692,7 +767,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
   }),
   t('list_my_worksheets', 'List My Worksheets', {
     description:
-      "The person's own worksheets: those where they are the employee, in a period (default this year). Found by the person's email on their employee in E-Komplet.",
+      "The person's own worksheets: those where they are the employee, in a period (default this calendar year, not the financial year; for a financial year give its dates from ekomplet_list_setup financial_years). Found by the person's email on their employee in E-Komplet.",
     inputShape: { fromDate: dateSchema.optional(), toDate: dateSchema.optional(), ...pageShape },
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/fitters`), read(`${P}/worksheets`)],
@@ -719,7 +794,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
   /* ================================================================ hours */
   t('list_hours', 'List Hours', {
     description:
-      'Hour registrations in a period (default this year), one page at a time: employee, project, category, hours, approval, cost codes and costs. With includeTotals E-Komplet adds its own totals.',
+      'Hour registrations in a period (default this calendar year, not the financial year; for a financial year give its dates from ekomplet_list_setup financial_years), one page at a time: employee, project, category, hours, approval, cost codes and costs. With includeTotals E-Komplet adds its own totals.',
     inputShape: {
       ...periodShape,
       includeTotals: z.boolean().optional(),
@@ -773,7 +848,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
   }),
   t('find_missing_hours', 'Find Missing Hours', {
     description:
-      'Employees in planning (or in the week overview) who registered fewer hours than a minimum in a period, fewest first: for "who has not handed in their hours for week 48?".',
+      'Employees in planning (or in the week overview) whose registered hours in a period are under a minimum, fewest first: for "who has not handed in their hours for week 48?". It compares hours only: part time, holidays and absence are not known here, so give a minimum that fits the period, and read the answer as who to ask, not who is late.',
     inputShape: {
       fromDate: dateSchema,
       toDate: dateSchema,
@@ -786,15 +861,15 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     handler: async (client, input) => missingHours(client, input),
   }),
   t('list_my_hours', 'List My Hours', {
-    description: "The person's own hour registrations in a period, added up per project. Found by the person's email on their employee.",
+    description: "The person's own hour registrations in a period: each registration (id, day, project, hours, note, approved) and the sum per project. Found by the person's email on their employee.",
     inputShape: { fromDate: dateSchema, toDate: dateSchema },
-    outputShape: hoursSummaryShape,
+    outputShape: myHoursShape,
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/fitters`), read(`${P}/paginatedfitterhours`)],
     functions: [],
     handler: async (client, input) => {
       const employeeId = await myFitterId(client);
-      return hoursSummary(client, { ...input, groupBy: 'project', employeeId });
+      return myHours(client, employeeId, input);
     },
   }),
 
@@ -905,6 +980,19 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     functions: [],
     handler: async (client, input) => readAnswer(await client.get(`${P}/invoices`, listQuery(input))),
   }),
+  t('find_overdue_invoices', 'Find Overdue Invoices', {
+    description:
+      'Booked sales invoices that are due and not paid in full, per customer, largest amount first, with days overdue and the latest reminder: for "who owes us money?". Drafts and credit notes are left out. Reads the invoices dated in the period (default the last two years).',
+    inputShape: {
+      fromDate: dateSchema.optional().describe('Earliest invoice date to read. Default two years back.'),
+    },
+    outputShape: overdueInvoicesShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/invoices`)],
+    functions: [],
+    handler: async (client, input) =>
+      overdueInvoices(client, { fromDate: input.fromDate ?? new Date(Date.now() - 730 * 86_400_000).toISOString().slice(0, 10) }),
+  }),
   t('get_invoice', 'Get Invoice', {
     description: 'One sales invoice by id, optionally with its lines.',
     inputShape: {
@@ -953,6 +1041,24 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     functions: [],
     handler: async (client, input) =>
       readAnswer(await client.get(`${P}/offers`, { ...listQuery(input), includeAggregates: input.includeTotals })),
+  }),
+  t('find_offers_to_follow_up', 'Find Offers To Follow Up', {
+    description:
+      'Open offers (not won, still active) whose follow-up date has come, or that run out within some days, earliest first: for "which offers should I call about this week?". Reads offers created in the period (default the last year).',
+    inputShape: {
+      fromDate: dateSchema.optional().describe('Earliest creation date to read. Default one year back.'),
+      expiresWithinDays: z.number().int().min(0).max(365).optional().describe('Also offers that run out within this many days. Default 7.'),
+      responsible: shortText(200).optional().describe('Part of the responsible person\'s name, to see only theirs.'),
+    },
+    outputShape: offersToFollowUpShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/offers`)],
+    functions: [],
+    handler: async (client, input) =>
+      offersToFollowUp(client, {
+        ...input,
+        fromDate: input.fromDate ?? new Date(Date.now() - 365 * 86_400_000).toISOString().slice(0, 10),
+      }),
   }),
   t('get_offer', 'Get Offer', {
     description: 'One offer by id, optionally with its lines and texts.',
@@ -1034,9 +1140,10 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
 
   /* ================================================================ finance */
   t('list_accounts', 'List Accounts', {
-    description: 'The chart of accounts (finanskonti) with balances on a date, optionally with sub-accounts; or one account by id. Read only: the chart of accounts is never changed here.',
+    description: 'The chart of accounts (finanskonti) with balances on a date, optionally with sub-accounts; one account by its number (kontonummer) on a date; or one account by id (its current balance). Read only: the chart of accounts is never changed here.',
     inputShape: {
-      accountId: intId.optional(),
+      accountId: intId.optional().describe("E-Komplet's internal id of the account, not its number. Not together with date."),
+      accountNumber: z.number().int().min(0).max(2_147_483_647).optional().describe('The account number (kontonummer), for its balance on the date.'),
       date: dateSchema.optional().describe('Balances on this date.'),
       includeSubAccounts: z.boolean().optional(),
       updatedAfter: dateTimeSchema.optional(),
@@ -1045,8 +1152,22 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/financialaccounts`), read(`${P}/financialaccounts/{accountId}`)],
     functions: [],
-    handler: async (client, input) =>
-      input.accountId !== undefined
+    handler: async (client, input) => {
+      if (input.accountId !== undefined && input.date !== undefined) {
+        throw new Error('E-Komplet gives one account by id only with its current balance. For a balance on a date, give accountNumber with the date.');
+      }
+      if (input.accountNumber !== undefined) {
+        const { rows, truncated } = await listAll(client, `${P}/financialaccounts`, {
+          date: input.date,
+          includeSubAccounts: input.includeSubAccounts === undefined ? undefined : String(input.includeSubAccounts),
+        });
+        const matches = rows.filter(row => String(row.accountNumber ?? row.number ?? '') === String(input.accountNumber));
+        if (matches.length === 0) {
+          throw new Error(truncated ? 'The account was not among the accounts read; give its id instead.' : 'No account with that number on this site.');
+        }
+        return { date: input.date ?? null, accounts: matches };
+      }
+      return input.accountId !== undefined
         ? readAnswer(await client.get(`${P}/financialaccounts/${seg(input.accountId, 'accountId')}`))
         : readAnswer(
             await client.get(`${P}/financialaccounts`, {
@@ -1056,7 +1177,8 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
               includeSubAccounts: input.includeSubAccounts === undefined ? undefined : String(input.includeSubAccounts),
               updatedAfter: input.updatedAfter,
             }),
-          ),
+          );
+    },
   }),
   t('list_ledger_entries', 'List Ledger Entries', {
     description:
@@ -1221,7 +1343,6 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       endDate: dateSchema.optional(),
       note: longText(4000).optional(),
       requisitionNumber: shortText(100).optional(),
-      autoPostPurchaseInvoices: z.boolean().optional(),
       contactPerson: contactSchema.optional(),
       address: addressSchema.optional(),
       worksheets: z
@@ -1263,7 +1384,6 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
             endDate: dateTime(input.endDate),
             note: input.note,
             requisitionNumber: input.requisitionNumber,
-            autoPostPurchaseInvoices: input.autoPostPurchaseInvoices,
             contactPerson: input.contactPerson,
             address: input.address,
             projectWorksheets: input.worksheets?.map(sheet =>
@@ -1294,7 +1414,6 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       departmentId: intId.optional(),
       carrierId: intId.optional(),
       purposeId: intId.optional(),
-      autoPostPurchaseInvoices: z.boolean().optional(),
     },
     annotations: WRITE_TOOL_ANNOTATIONS,
     upstream: [write('PATCH', `${P}/projects/{projectId}`)],
@@ -1314,7 +1433,6 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
         dimensionDepartmentID: input.departmentId,
         dimensionCarrierID: input.carrierId,
         dimensionPurposeID: input.purposeId,
-        autoPostPurchaseInvoices: input.autoPostPurchaseInvoices,
       });
       if (Object.keys(patch).length === 0) throw new Error('Give at least one field to change.');
       return writeAnswer(await client.patch(`${P}/projects/${seg(input.projectId, 'projectId')}`, patch));
@@ -1432,10 +1550,9 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       ),
   }),
   t('update_project_budget', 'Update Project Budget', {
-    description: `Change a project's budget totals. E-Komplet writes every field it is sent, so read the budget first (ekomplet_get_project_budget) and send the fields you keep as well as those you change. ${CHANGE_NOTE}`,
+    description: `Change a project's budget totals. The budget is read just before, and only the fields given change; the rest stay as they are. ${CHANGE_NOTE}`,
     inputShape: {
       projectId: id('project'),
-      budgetId: z.number().int().positive().describe("The budget's id, from ekomplet_get_project_budget."),
       materialCosts: money.optional(),
       hourRate: money.optional(),
       totalHours: z.number().min(0).max(1e7).optional(),
@@ -1452,15 +1569,15 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       note: longText(1000).optional(),
     },
     annotations: WRITE_TOOL_ANNOTATIONS,
-    upstream: [write('PUT', `${P}/projects/budgets`)],
+    upstream: [read(`${P}/projects/budgets/{projectId}`), write('PUT', `${P}/projects/budgets`)],
     // Budgeting is none of the business functions (src/functions.ts).
     functions: [],
-    handler: async (client, input) =>
-      writeAnswer(
-        await client.put(
-          `${P}/projects/budgets`,
-          compact({
-            id: input.budgetId,
+    handler: async (client, input) => {
+      const current = await currentProjectBudget(client, input.projectId);
+      return writeAnswer(
+        await client.put(`${P}/projects/budgets`, {
+          ...current,
+          ...compact({
             projectID: input.projectId,
             currencyID: input.currencyId,
             materialCosts: input.materialCosts,
@@ -1477,8 +1594,9 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
             projectPosts: input.projectPosts,
             note: input.note,
           }),
-        ),
-      ),
+        }),
+      );
+    },
   }),
 
   /* ================================================================ changes: worksheets */
@@ -1551,18 +1669,22 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     handler: async (client, input) => sendRows(input.items, (row: HourRow) => client.post(`${P}/fitterhours`, [hourBody(row)])),
   }),
   t('update_hours', 'Update Hours', {
-    description: `Correct up to 200 existing hour registrations by id: E-Komplet writes the registration as sent, so give all its fields. ${CHANGE_NOTE}`,
-    inputShape: { items: batchItems(z.strictObject({ hourId: id('hour registration'), ...hourRow.shape }), 200) },
+    description: `Correct up to 200 existing hour registrations by id. Each is read just before, and only the fields given change; the rest stay as they are. ${CHANGE_NOTE}`,
+    inputShape: { items: batchItems(z.strictObject({ hourId: id('hour registration'), ...hourRow.partial().shape }), 200) },
     outputShape: batchOutputShape(),
     annotations: WRITE_TOOL_ANNOTATIONS,
-    upstream: [write('POST', `${P}/fitterhours`)],
+    upstream: [search(`${P}/fitterhours/query`), write('POST', `${P}/fitterhours`)],
     batch: { maxItems: 200, itemLogFields: ['hourId', 'employeeId', 'projectId', 'date', 'hours'] },
     // Correcting hours is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) =>
       sendRows(
         input.items,
-        row => client.post(`${P}/fitterhours`, [hourBody(row, row.hourId)]),
+        async row => {
+          const { hourId, ...change } = row;
+          const current = await currentHour(client, hourId);
+          return client.post(`${P}/fitterhours`, [mergedHourBody(current, change, hourId)]);
+        },
         uniqueBy(input.items, row => row.hourId, 'hour registration'),
       ),
   }),
@@ -1578,6 +1700,42 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     handler: async (client, input) => {
       const employeeId = await myFitterId(client);
       return sendRows(input.items, row => client.post(`${P}/fitterhours`, [hourBody({ ...row, employeeId })]));
+    },
+  }),
+  t('update_my_hours', 'Update My Hours', {
+    description: `Correct the person's own hour registrations (up to 50) by id, from ekomplet_list_my_hours: hours, day, project, note or cost code. Each is read just before; one that is not the person's own, or is approved already, is not changed. ${CHANGE_NOTE}`,
+    inputShape: {
+      items: batchItems(
+        z.strictObject({
+          hourId: id('hour registration'),
+          projectId: id('project').optional(),
+          date: dateSchema.optional(),
+          hours: z.number().finite().min(0).max(24).optional().describe('The new number of hours; 0 empties the registration.'),
+          note: longText(1000).optional(),
+          projectCostCodeId: intId.optional(),
+        }),
+        50,
+      ),
+    },
+    outputShape: batchOutputShape(),
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/fitters`), search(`${P}/fitterhours/query`), write('POST', `${P}/fitterhours`)],
+    batch: { maxItems: 50, itemLogFields: ['hourId', 'projectId', 'date', 'hours'] },
+    // Correcting one's own hours is none of the business functions (src/functions.ts).
+    functions: [],
+    handler: async (client, input) => {
+      const employeeId = await myFitterId(client);
+      return sendRows(
+        input.items,
+        async row => {
+          const { hourId, ...change } = row;
+          const current = await currentHour(client, hourId);
+          if (num(current.fitterID) !== employeeId) throw new BatchRowNotSentError('Not sent: that hour registration is not your own.');
+          if (text(current.approvedDate) !== null) throw new BatchRowNotSentError('Not sent: the registration is approved; ask the office to correct it.');
+          return client.post(`${P}/fitterhours`, [mergedHourBody(current, { ...change, employeeId }, hourId)]);
+        },
+        uniqueBy(input.items, row => row.hourId, 'hour registration'),
+      );
     },
   }),
 
@@ -1809,7 +1967,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     handler: async (client, input) => writeAnswer(await client.post(`${P}/invoices/project`, { reference: input.projectNumber })),
   }),
   t('update_invoice_texts', 'Update Invoice Texts', {
-    description: `Change the texts on a sales invoice: work description, project description, billing note and work notes. Only the fields given change. ${CHANGE_NOTE}`,
+    description: `Change the texts on a draft sales invoice (fakturagrundlag): work description, project description, billing note and work notes. Only the fields given change. The invoice is read first; a booked or sent invoice is not changed. ${CHANGE_NOTE}`,
     inputShape: {
       invoiceId: id('invoice'),
       workDescription: longText(8000).optional(),
@@ -1818,13 +1976,14 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       workNotes: longText(8000).optional(),
     },
     annotations: WRITE_TOOL_ANNOTATIONS,
-    upstream: [write('PATCH', `${P}/invoices/{invoiceId}/descriptions`)],
+    upstream: [read(`${P}/invoices/{invoiceId}`), write('PATCH', `${P}/invoices/{invoiceId}/descriptions`)],
     // Changing texts is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) => {
       const { invoiceId, ...texts } = input;
       const patch = compact(texts);
       if (Object.keys(patch).length === 0) throw new Error('Give at least one text to change.');
+      await assertDraftInvoice(client, invoiceId);
       return writeAnswer(await client.patch(`${P}/invoices/${seg(invoiceId, 'invoiceId')}/descriptions`, patch));
     },
   }),
@@ -1832,15 +1991,17 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     description: `Set or clear the requisition number (rekvisitionsnummer) on a draft invoice; E-Komplet changes it only on a draft. ${CHANGE_NOTE}`,
     inputShape: { invoiceId: id('invoice'), requisitionNumber: z.string().max(100).describe('Empty to clear it.') },
     annotations: WRITE_TOOL_ANNOTATIONS,
-    upstream: [write('PATCH', `${P}/invoices/{invoiceId}/requisitionnumber`)],
+    upstream: [read(`${P}/invoices/{invoiceId}`), write('PATCH', `${P}/invoices/{invoiceId}/requisitionnumber`)],
     // Changing a reference is none of the business functions (src/functions.ts).
     functions: [],
-    handler: async (client, input) =>
-      writeAnswer(
+    handler: async (client, input) => {
+      await assertDraftInvoice(client, input.invoiceId);
+      return writeAnswer(
         await client.patch(`${P}/invoices/${seg(input.invoiceId, 'invoiceId')}/requisitionnumber`, {
           requisitionNumber: input.requisitionNumber === '' ? null : input.requisitionNumber,
         }),
-      ),
+      );
+    },
   }),
   t('add_invoice_lines', 'Add Invoice Lines', {
     description: `Add up to 200 lines to draft invoices (fakturagrundlag). Each invoice is read first, and a row for an invoice that is not a draft is not sent. ${CHANGE_NOTE}`,
@@ -1858,11 +2019,11 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       }),
   }),
   t('update_invoice_lines', 'Update Invoice Lines', {
-    description: `Change up to 200 lines of draft invoices; E-Komplet writes the line as sent, so give all its fields. A row for an invoice that is not a draft is not sent. ${CHANGE_NOTE}`,
+    description: `Change up to 200 lines of draft invoices (fakturagrundlag). Each line and its invoice are read just before, and only the fields given change; a line on an invoice that is not a draft is not changed. ${CHANGE_NOTE}`,
     inputShape: { items: batchItems(invoiceLineUpdateRow, 200) },
     outputShape: batchOutputShape(),
     annotations: WRITE_TOOL_ANNOTATIONS,
-    upstream: [read(`${P}/invoices/{invoiceId}`), write('PUT', `${P}/invoiceLines`)],
+    upstream: [read(`${P}/invoicelines/{lineId}`), read(`${P}/invoices/{invoiceId}`), write('PUT', `${P}/invoiceLines`)],
     batch: { maxItems: 200, itemLogFields: ['lineId', 'invoiceId', 'quantity', 'salesPrice'] },
     // Lines on a draft are none of the business functions (src/functions.ts).
     functions: [],
@@ -1870,8 +2031,10 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       sendRows(
         input.items,
         async row => {
-          await assertDraftInvoice(client, row.invoiceId);
-          return client.put(`${P}/invoiceLines`, [invoiceLineBody(row, row.lineId)]);
+          const current = await currentInvoiceLine(client, row.lineId);
+          const body = mergedInvoiceLineBody(current, row);
+          await assertDraftInvoice(client, body.invoiceId as number);
+          return client.put(`${P}/invoiceLines`, [body]);
         },
         uniqueBy(input.items, row => row.lineId, 'line'),
       ),
@@ -1959,18 +2122,26 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     handler: async (client, input) => sendRows(input.items, (row: OfferLineRow) => client.post(`${P}/offers/lines`, [offerLineBody(row)])),
   }),
   t('update_offer_lines', 'Update Offer Lines', {
-    description: `Replace up to 200 offer lines by id: E-Komplet writes every field but the position as sent, so give the whole line. ${CHANGE_NOTE}`,
+    description: `Change up to 200 offer lines by id. Each line is read just before, and only the fields given change; the rest stay as they are. ${CHANGE_NOTE}`,
     inputShape: { items: batchItems(offerLineUpdateRow, 200) },
     outputShape: batchOutputShape(),
     annotations: WRITE_TOOL_ANNOTATIONS,
-    upstream: [write('PUT', `${P}/offers/lines`)],
+    upstream: [read(`${P}/offers/lines/{lineId}`), write('PUT', `${P}/offers/lines`)],
     batch: { maxItems: 200, itemLogFields: ['lineId', 'offerId', 'quantity', 'salesPrice'] },
     // Offer lines are none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) =>
       sendRows(
         input.items,
-        row => client.put(`${P}/offers/lines`, [offerLineBody(row, row.lineId)]),
+        async row => {
+          const current = await currentOfferLine(client, row.lineId);
+          if (row.offerId !== undefined && row.offerId !== num(current.offerID)) {
+            throw new BatchRowNotSentError('Not sent: that line belongs to another offer than the one given.');
+          }
+          const change = offerLineBody({ ...row, offerId: row.offerId ?? (num(current.offerID) as number), lineType: row.lineType ?? 'item' });
+          if (row.lineType === undefined) delete (change as Record<string, unknown>).offerItemStateID;
+          return client.put(`${P}/offers/lines`, [mergedOfferLine(current, change, row.lineId)]);
+        },
         uniqueBy(input.items, row => row.lineId, 'line'),
       ),
   }),
