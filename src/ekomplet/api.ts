@@ -59,13 +59,17 @@ export function readAnswer(value: unknown): unknown {
  * file. That is refused like any other read, so the error body (and its text) is never passed on as the file.
  */
 export function fileAnswer<T extends { contentType: string | null; base64: string }>(file: T): T {
-  // Decided by the content type or the first bytes, whatever the size: a file that starts like JSON is read whole.
+  // Decided by the content type or the first byte that is not whitespace (or a byte order mark), in the whole file,
+  // whatever its size (the client has already capped it): a file that starts like JSON is read as JSON.
   const json = /json/i.test(file.contentType ?? '');
-  const start = Buffer.from(file.base64.slice(0, 64), 'base64').toString('utf8').replace(/^\uFEFF/, '').trimStart();
-  if (json || start.startsWith('{')) {
+  const bytes = Buffer.from(file.base64, 'base64');
+  let first = 0;
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) first = 3;
+  while (first < bytes.length && (bytes[first] === 0x20 || bytes[first] === 0x09 || bytes[first] === 0x0a || bytes[first] === 0x0d)) first += 1;
+  if (json || bytes[first] === 0x7b) {
     let body: unknown;
     try {
-      body = JSON.parse(Buffer.from(file.base64, 'base64').toString('utf8').replace(/^\uFEFF/, ''));
+      body = JSON.parse(bytes.subarray(first).toString('utf8'));
     } catch {
       body = undefined;
     }

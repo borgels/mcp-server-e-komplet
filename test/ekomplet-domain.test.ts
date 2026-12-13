@@ -298,3 +298,13 @@ describe('a large file answer with hasErrors', () => {
     expect((await gw.callTool('get_project_documentation', { projectId: 1 })).isError).toBe(true);
   });
 });
+
+describe('a file answer with hasErrors after whitespace', () => {
+  it('is an error however much whitespace comes first', async () => {
+    for (const lead of ['', ' '.repeat(48), '\uFEFF' + '\r\n\t'.repeat(40)]) {
+      const fetchImpl = vi.fn(async () => new Response(`${lead}{"hasErrors":true,"errorMessage":"Intern fejl for Jane Doe"}`, { headers: { 'content-type': 'application/octet-stream' } }));
+      const gw = createEkompletGateway({ apiKey: KEY, siteName: 'demosite', baseUrl: BASE, fetchImpl: fetchImpl as unknown as typeof fetch, maxAttempts: 1 });
+      expect((await gw.callTool('get_project_documentation', { projectId: 1 })).isError, JSON.stringify(lead.slice(0, 4))).toBe(true);
+    }
+  });
+});
