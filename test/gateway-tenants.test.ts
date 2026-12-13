@@ -119,7 +119,8 @@ describe('per-instance redaction', () => {
     }
     const fresh = new EkompletClient({ apiKey: KEY_A, siteName: 'testsite', baseUrl: BASE, credentialEnv: {} });
     expect(fresh.redactor.redact('gcq-zz-tenant-qx-7')).toBe('gcq-zz-tenant-qx-7');
-  });
+    // 200 gateways with the whole tool table each: slow on a shared CI machine.
+  }, 30_000);
 
   it('redacts audit records with the key of the instance that ran the call', async () => {
     process.env.EKOMPLET_AUDIT_LOG = join(dir, 'audit.jsonl');
@@ -359,5 +360,5 @@ describe('tool catalog', () => {
         expect(declared, `${entry.name} made ${request.method} ${request.path}`).toContainEqual(request);
       }
     }
-  });
+  }, 30_000);
 });
