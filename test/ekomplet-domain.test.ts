@@ -241,3 +241,41 @@ describe('the key check', () => {
     expect((await gw.callTool('get_site_info', {})).structuredContent).toEqual({ name: 'Demofirma ApS' });
   });
 });
+
+describe('a read E-Komplet answered with hasErrors', () => {
+  const FAILED = { data: [], hasErrors: true, errorMessage: 'Intern fejl for Jane Doe' };
+
+  it('never becomes "0 hours" for the person: the summary is an error', async () => {
+    const { gw } = gateway(url =>
+      url.pathname.endsWith('/fitters') ? { data: [{ id: 4, email: EMAIL, isPlannable: true }], hasErrors: false } : FAILED,
+    );
+    const result = await gw.callTool('list_my_hours', { fromDate: '2026-11-23', toDate: '2026-11-29' }, { actAs: { email: EMAIL } });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toBeUndefined();
+    expect(texts(result).join(' ')).toContain('answered the read with an error');
+    expect(texts(result).join(' ')).not.toContain('Jane Doe');
+  });
+
+  it('is an error in the summaries, a passed-on list and a list with data next to the flag', async () => {
+    for (const [tool, input] of [
+      ['find_overdue_invoices', {}],
+      ['find_projects_over_budget', {}],
+      ['list_employees', {}],
+      ['list_customers', {}],
+    ] as const) {
+      const { gw } = gateway(() => FAILED);
+      const result = await gw.callTool(tool, input);
+      expect(result.isError, tool).toBe(true);
+    }
+    const { gw } = gateway(() => ({ data: [{ id: 1, name: 'Demo' }], hasErrors: true }));
+    expect((await gw.callTool('list_employees', {})).isError).toBe(true);
+  });
+
+  it('stops a change that reads first: nothing is sent', async () => {
+    const { gw, calls } = gateway(() => FAILED);
+    const result = await gw.callTool('delete_draft_invoices', { items: [{ invoiceId: 5 }] });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({ ok: 0, failed: 1, unknown: 0 });
+    expect(calls()).toEqual(['GET /api/v4/invoices/5']);
+  });
+});

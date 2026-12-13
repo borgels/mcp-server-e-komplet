@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- Every read E-Komplet answers with HTTP 200 and `hasErrors: true` is an error, whatever data is next to the flag (#11). No summary is built on it, so `list_my_hours` and the other overviews never answer "0 hours" or "nothing overdue" when E-Komplet reported a failure. A change that reads just before stops, and its row is `failed` with nothing sent.
+
 ## 0.1.1
 
 - `get_site_info` takes an answer with `hasErrors` as an error, also when it has data, so a refused key is never read as a working one (#11).

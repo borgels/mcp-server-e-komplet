@@ -117,7 +117,7 @@ Lists are read one page at a time (`page`, `pageSize` up to 1,000) and most take
 - **A change keeps what it does not name.** An hour registration, an invoice line, an offer line and a project budget are read just before a change, and only the fields given change.
 - **The person's own hours.** `register_my_hours` takes no hour rate, and `update_my_hours` changes only the person's own registrations that are not approved yet.
 - **Salary stays as it is.** `update_employee` reads the employee first and keeps salary, user and planning fields; it cannot change them.
-- **Errors in a 200 answer.** E-Komplet often answers HTTP 200 with `hasErrors`. A call where nothing was done is an error; one where part was done says so. The vendor's text is never passed on.
+- **Errors in a 200 answer.** E-Komplet often answers HTTP 200 with `hasErrors`. A read with it is always an error, so no overview is built on a failed answer; a change where nothing was done is an error, and one where part was done says so. The vendor's text is never passed on.
 
 ## What is deliberately not exposed
 

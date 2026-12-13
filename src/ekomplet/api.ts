@@ -28,8 +28,29 @@ export function asObject(value: unknown): Row {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Row) : {};
 }
 
-/** A successful read, with failures inside it as our own text. */
+/** Our text when E-Komplet answered a read with HTTP 200 and `hasErrors: true`: its data cannot be trusted. */
+export const READ_FAILED_TEXT =
+  'E-Komplet answered the read with an error (hasErrors), so there is no reliable answer. Nothing was changed. Try again in a moment.';
+
+/**
+ * E-Komplet answered a read with `hasErrors: true`. The data next to the flag (often none, or an empty list) is not
+ * an answer: a summary built on it would say "0 hours" or "nothing overdue" when the truth is unknown. It is an error.
+ * A read inside a change is always the read just before the write (writes go through writeAnswer), so the row was not
+ * sent: a BatchRowNotSentError, and the batch marks the row `failed`.
+ */
+export class EkompletReadFailedError extends BatchRowNotSentError {
+  constructor() {
+    super(READ_FAILED_TEXT);
+    this.name = 'EkompletReadFailedError';
+  }
+}
+
+/**
+ * A successful read, with failures inside it as our own text. An answer with `hasErrors: true` is refused
+ * (EkompletReadFailedError), whatever data it has, so no tool passes on or sums up an answer E-Komplet said failed.
+ */
 export function readAnswer(value: unknown): unknown {
+  if (asObject(value).hasErrors === true) throw new EkompletReadFailedError();
   return nestedFailuresAsStatus(value);
 }
 
