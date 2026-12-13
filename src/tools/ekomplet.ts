@@ -31,6 +31,7 @@ import {
   filterSchema,
   guidSchema,
   intId,
+  fileAnswer,
   listAll,
   listQuery,
   longText,
@@ -721,7 +722,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/projects/{projectId}/documentation`)],
     functions: [],
-    handler: async (client, input) => client.getBinary(`${P}/projects/${seg(input.projectId, 'projectId')}/documentation`),
+    handler: async (client, input) => fileAnswer(await client.getBinary(`${P}/projects/${seg(input.projectId, 'projectId')}/documentation`)),
   }),
   t('list_deleted', 'List Deleted Records', {
     description: 'Projects or hour registrations deleted in E-Komplet in a period: for keeping a report or another system in step.',

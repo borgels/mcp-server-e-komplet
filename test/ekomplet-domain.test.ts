@@ -279,3 +279,13 @@ describe('a read E-Komplet answered with hasErrors', () => {
     expect(calls()).toEqual(['GET /api/v4/invoices/5']);
   });
 });
+
+describe('a file E-Komplet answered with hasErrors', () => {
+  it('is an error, and the error body is never passed on as the file', async () => {
+    const { gw } = gateway(() => ({ hasErrors: true, data: null, errorMessage: 'Intern fejl for Jane Doe' }));
+    const result = await gw.callTool('get_project_documentation', { projectId: 1 });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(Buffer.from('Jane Doe').toString('base64').slice(0, 8));
+    expect(texts(result).join(' ')).not.toContain('Jane Doe');
+  });
+});

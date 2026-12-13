@@ -54,6 +54,25 @@ export function readAnswer(value: unknown): unknown {
   return nestedFailuresAsStatus(value);
 }
 
+/**
+ * A file read: E-Komplet can answer the file path with HTTP 200 and a JSON body with `hasErrors: true` instead of the
+ * file. That is refused like any other read, so the error body (and its text) is never passed on as the file.
+ */
+export function fileAnswer<T extends { contentType: string | null; base64: string }>(file: T): T {
+  const json = /json/i.test(file.contentType ?? '');
+  const text = json || file.base64.length < 2_000_000 ? Buffer.from(file.base64, 'base64').toString('utf8').trimStart() : '';
+  if (json || text.startsWith('{')) {
+    let body: unknown;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = undefined;
+    }
+    if (asObject(body).hasErrors === true) throw new EkompletReadFailedError();
+  }
+  return file;
+}
+
 /** Our text when E-Komplet answered a change with an error inside a successful answer and did nothing. */
 export const REFUSED_TEXT =
   'E-Komplet did not accept the change: its answer reported an error and nothing done. Check the ids (do they exist on this site?) and the required fields, then try again.';

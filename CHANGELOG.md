@@ -2,7 +2,7 @@
 
 ## 0.1.2
 
-- Every read E-Komplet answers with HTTP 200 and `hasErrors: true` is an error, whatever data is next to the flag (#11). No summary is built on it, so `list_my_hours` and the other overviews never answer "0 hours" or "nothing overdue" when E-Komplet reported a failure. A change that reads just before stops, and its row is `failed` with nothing sent.
+- Every read E-Komplet answers with HTTP 200 and `hasErrors: true` is an error, whatever data is next to the flag (#11). No summary is built on it, so `list_my_hours` and the other overviews never answer "0 hours" or "nothing overdue" when E-Komplet reported a failure. A change that reads just before stops, and its row is `failed` with nothing sent. The same holds for the project documentation file: a JSON answer with `hasErrors` on the file path is an error, never passed on as the file.
 
 ## 0.1.1
 
