@@ -41,6 +41,7 @@ import {
   pageShape,
   periodShape,
   quantity,
+  EkompletRefusedError,
   readAnswer,
   rowsOf,
   seg,
@@ -570,6 +571,8 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     functions: [],
     handler: async client => {
       const answer = asObject(readAnswer(await client.get(`${P}/sitemetadata`)));
+      // A refused key can come back as HTTP 200 with hasErrors; the check must not read that as a working key (#11).
+      if (answer.hasErrors === true) throw new EkompletRefusedError();
       const data = asObject(answer.data);
       const { logo: _logo, ...rest } = data;
       return Object.keys(data).length ? rest : answer;

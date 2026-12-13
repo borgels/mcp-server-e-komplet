@@ -229,3 +229,15 @@ describe('the overviews', () => {
     expect(result.structuredContent).toMatchObject({ offers: [{ offerId: '1', reason: 'follow_up' }] });
   });
 });
+
+describe('the key check', () => {
+  it('takes an answer with hasErrors as an error, also when it has data', async () => {
+    for (const body of [{ hasErrors: true }, { hasErrors: true, data: { name: 'Demofirma ApS' } }]) {
+      const { gw } = gateway(() => body);
+      const result = await gw.callTool('get_site_info', {});
+      expect(result.isError, JSON.stringify(body)).toBe(true);
+    }
+    const { gw } = gateway(() => ({ data: { name: 'Demofirma ApS', logo: 'x' } }));
+    expect((await gw.callTool('get_site_info', {})).structuredContent).toEqual({ name: 'Demofirma ApS' });
+  });
+});

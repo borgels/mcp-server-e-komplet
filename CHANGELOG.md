@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- `get_site_info` takes an answer with `hasErrors` as an error, also when it has data, so a refused key is never read as a working one (#11).
+
 ## 0.1.0
 
 - First version, for E-Komplet's external API v4 (`apikey` and `sitename` headers).
