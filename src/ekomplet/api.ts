@@ -28,9 +28,54 @@ export function asObject(value: unknown): Row {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Row) : {};
 }
 
-/** A successful read, with failures inside it as our own text. */
+/** Our text when E-Komplet answered a read with HTTP 200 and `hasErrors: true`: its data cannot be trusted. */
+export const READ_FAILED_TEXT =
+  'E-Komplet answered the read with an error (hasErrors), so there is no reliable answer. Nothing was changed. Try again in a moment.';
+
+/**
+ * E-Komplet answered a read with `hasErrors: true`. The data next to the flag (often none, or an empty list) is not
+ * an answer: a summary built on it would say "0 hours" or "nothing overdue" when the truth is unknown. It is an error.
+ * A read inside a change is always the read just before the write (writes go through writeAnswer), so the row was not
+ * sent: a BatchRowNotSentError, and the batch marks the row `failed`.
+ */
+export class EkompletReadFailedError extends BatchRowNotSentError {
+  constructor() {
+    super(READ_FAILED_TEXT);
+    this.name = 'EkompletReadFailedError';
+  }
+}
+
+/**
+ * A successful read, with failures inside it as our own text. An answer with `hasErrors: true` is refused
+ * (EkompletReadFailedError), whatever data it has, so no tool passes on or sums up an answer E-Komplet said failed.
+ */
 export function readAnswer(value: unknown): unknown {
+  if (asObject(value).hasErrors === true) throw new EkompletReadFailedError();
   return nestedFailuresAsStatus(value);
+}
+
+/**
+ * A file read: E-Komplet can answer the file path with HTTP 200 and a JSON body with `hasErrors: true` instead of the
+ * file. That is refused like any other read, so the error body (and its text) is never passed on as the file.
+ */
+export function fileAnswer<T extends { contentType: string | null; base64: string }>(file: T): T {
+  // Decided by the content type or the first byte that is not whitespace (or a byte order mark), in the whole file,
+  // whatever its size (the client has already capped it): a file that starts like JSON is read as JSON.
+  const json = /json/i.test(file.contentType ?? '');
+  const bytes = Buffer.from(file.base64, 'base64');
+  let first = 0;
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) first = 3;
+  while (first < bytes.length && (bytes[first] === 0x20 || bytes[first] === 0x09 || bytes[first] === 0x0a || bytes[first] === 0x0d)) first += 1;
+  if (json || bytes[first] === 0x7b) {
+    let body: unknown;
+    try {
+      body = JSON.parse(bytes.subarray(first).toString('utf8'));
+    } catch {
+      body = undefined;
+    }
+    if (asObject(body).hasErrors === true) throw new EkompletReadFailedError();
+  }
+  return file;
 }
 
 /** Our text when E-Komplet answered a change with an error inside a successful answer and did nothing. */

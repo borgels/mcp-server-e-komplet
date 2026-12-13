@@ -241,3 +241,70 @@ describe('the key check', () => {
     expect((await gw.callTool('get_site_info', {})).structuredContent).toEqual({ name: 'Demofirma ApS' });
   });
 });
+
+describe('a read E-Komplet answered with hasErrors', () => {
+  const FAILED = { data: [], hasErrors: true, errorMessage: 'Intern fejl for Jane Doe' };
+
+  it('never becomes "0 hours" for the person: the summary is an error', async () => {
+    const { gw } = gateway(url =>
+      url.pathname.endsWith('/fitters') ? { data: [{ id: 4, email: EMAIL, isPlannable: true }], hasErrors: false } : FAILED,
+    );
+    const result = await gw.callTool('list_my_hours', { fromDate: '2026-11-23', toDate: '2026-11-29' }, { actAs: { email: EMAIL } });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toBeUndefined();
+    expect(texts(result).join(' ')).toContain('answered the read with an error');
+    expect(texts(result).join(' ')).not.toContain('Jane Doe');
+  });
+
+  it('is an error in the summaries, a passed-on list and a list with data next to the flag', async () => {
+    for (const [tool, input] of [
+      ['find_overdue_invoices', {}],
+      ['find_projects_over_budget', {}],
+      ['list_employees', {}],
+      ['list_customers', {}],
+    ] as const) {
+      const { gw } = gateway(() => FAILED);
+      const result = await gw.callTool(tool, input);
+      expect(result.isError, tool).toBe(true);
+    }
+    const { gw } = gateway(() => ({ data: [{ id: 1, name: 'Demo' }], hasErrors: true }));
+    expect((await gw.callTool('list_employees', {})).isError).toBe(true);
+  });
+
+  it('stops a change that reads first: nothing is sent', async () => {
+    const { gw, calls } = gateway(() => FAILED);
+    const result = await gw.callTool('delete_draft_invoices', { items: [{ invoiceId: 5 }] });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({ ok: 0, failed: 1, unknown: 0 });
+    expect(calls()).toEqual(['GET /api/v4/invoices/5']);
+  });
+});
+
+describe('a file E-Komplet answered with hasErrors', () => {
+  it('is an error, and the error body is never passed on as the file', async () => {
+    const { gw } = gateway(() => ({ hasErrors: true, data: null, errorMessage: 'Intern fejl for Jane Doe' }));
+    const result = await gw.callTool('get_project_documentation', { projectId: 1 });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(Buffer.from('Jane Doe').toString('base64').slice(0, 8));
+    expect(texts(result).join(' ')).not.toContain('Jane Doe');
+  });
+});
+
+describe('a large file answer with hasErrors', () => {
+  it('is an error whatever its size and content type', async () => {
+    const big = { hasErrors: true, data: null, errorMessage: 'x'.repeat(1_500_000) };
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify(big), { headers: { 'content-type': 'application/octet-stream' } }));
+    const gw = createEkompletGateway({ apiKey: KEY, siteName: 'demosite', baseUrl: BASE, fetchImpl: fetchImpl as unknown as typeof fetch, maxAttempts: 1 });
+    expect((await gw.callTool('get_project_documentation', { projectId: 1 })).isError).toBe(true);
+  });
+});
+
+describe('a file answer with hasErrors after whitespace', () => {
+  it('is an error however much whitespace comes first', async () => {
+    for (const lead of ['', ' '.repeat(48), '\uFEFF' + '\r\n\t'.repeat(40)]) {
+      const fetchImpl = vi.fn(async () => new Response(`${lead}{"hasErrors":true,"errorMessage":"Intern fejl for Jane Doe"}`, { headers: { 'content-type': 'application/octet-stream' } }));
+      const gw = createEkompletGateway({ apiKey: KEY, siteName: 'demosite', baseUrl: BASE, fetchImpl: fetchImpl as unknown as typeof fetch, maxAttempts: 1 });
+      expect((await gw.callTool('get_project_documentation', { projectId: 1 })).isError, JSON.stringify(lead.slice(0, 4))).toBe(true);
+    }
+  });
+});
