@@ -289,3 +289,12 @@ describe('a file E-Komplet answered with hasErrors', () => {
     expect(texts(result).join(' ')).not.toContain('Jane Doe');
   });
 });
+
+describe('a large file answer with hasErrors', () => {
+  it('is an error whatever its size and content type', async () => {
+    const big = { hasErrors: true, data: null, errorMessage: 'x'.repeat(1_500_000) };
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify(big), { headers: { 'content-type': 'application/octet-stream' } }));
+    const gw = createEkompletGateway({ apiKey: KEY, siteName: 'demosite', baseUrl: BASE, fetchImpl: fetchImpl as unknown as typeof fetch, maxAttempts: 1 });
+    expect((await gw.callTool('get_project_documentation', { projectId: 1 })).isError).toBe(true);
+  });
+});
