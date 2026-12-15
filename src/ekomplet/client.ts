@@ -391,7 +391,11 @@ export class EkompletClient implements UpstreamClient {
 
         if (response) {
           if (canRetry && RETRYABLE_STATUS.has(response.status)) {
-            delayMs = this.retryDelay(attempt, parseRetryAfterMs(response.headers.get('retry-after')), slept);
+            const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
+            // E-Komplet counts its rate limit per key and minute and answers 429 with an empty body: a retry within the
+            // same minute is refused again and only uses up the quota. Without a Retry-After that fits the budget, the
+            // 429 goes back at once, with our text saying to wait until the next minute.
+            delayMs = response.status === 429 && retryAfterMs === undefined ? undefined : this.retryDelay(attempt, retryAfterMs, slept);
           }
           if (delayMs === undefined) {
             try {

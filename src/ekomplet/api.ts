@@ -1,7 +1,7 @@
 import { z } from 'zod/v4';
 import { ActAsRefusedError } from '../act-as.js';
 import { BatchRowNotSentError, rowWrite, runBatch, type BatchOutcome } from '../batch.js';
-import { formatUnknownError, nestedFailuresAsStatus } from '../errors.js';
+import { formatUnknownError, nestedFailuresAsStatus, vendorTexts } from '../errors.js';
 import { encodePathParam } from '../path-params.js';
 import { API_PREFIX, type QueryValue, type UpstreamClient } from './client.js';
 import { currentActAs, redactInScope } from './policy.js';
@@ -11,10 +11,13 @@ import { currentActAs, redactInScope } from './policy.js';
  *
  * - Every list is paged: `page` (from 1) and `pagesize` (at most 1000). A tool passes one page on, with `total` and
  *   `nextPage` as E-Komplet gives them; the summarising tools read at most MAX_PAGES pages and say when there was more.
+ * - Every answer is read in camelCase (camelKeys): some endpoints answer in PascalCase, envelope and rows alike.
  * - Every successful body goes through nestedFailuresAsStatus: the error texts E-Komplet puts in a successful body
- *   (`errorMessage`, `validationErrors` and the like) are reduced to our own fixed text.
- * - A change E-Komplet answers with `hasErrors: true` and nothing done is refused (EkompletRefusedError); with
- *   something done, the answer is passed on with a warning not to repeat the call.
+ *   (`errorMessage`, `errorObjects` and the like) are reduced to our own fixed text; validation messages are kept as
+ *   E-Komplet's data, marked and cut short.
+ * - A change E-Komplet answers with an error is refused (EkompletRefusedError) only when nothing can have been done,
+ *   of unknown outcome (EkompletUnknownOutcomeError) when it may have been, and passed on with a warning not to repeat
+ *   the call when something was done (writeAnswer).
  */
 
 export const P = API_PREFIX;
@@ -26,6 +29,56 @@ export const SUMMARY_PAGE_SIZE = 1000;
 
 export function asObject(value: unknown): Row {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Row) : {};
+}
+
+/* ------------------------------------------------------------------ the envelope */
+
+/** A key that is a plain identifier (no spaces): only such keys are turned into camelCase. */
+const IDENTIFIER_KEY = /^[A-Z][A-Za-z0-9_]*$/;
+
+/**
+ * One key in camelCase. Most of E-Komplet's API answers in camelCase, but debtors, GET /offers, purchase invoices and
+ * GET /purchaseinvoicelines answer in PascalCase, in the envelope and in the rows (HasErrors, Data, DebtorName, ID).
+ * `HasErrors` becomes `hasErrors`, `DebtorID` becomes `debtorID`, `ID` and `CVR` become `id` and `cvr`, and `EANNumber`
+ * becomes `eanNumber`. A key that is not a plain identifier (a text with spaces) is left as it is.
+ */
+export function camelKey(key: string): string {
+  if (!IDENTIFIER_KEY.test(key)) return key;
+  if (!/[a-z]/.test(key)) return key.toLowerCase();
+  const run = /^[A-Z]+/.exec(key)?.[0] ?? '';
+  if (run.length <= 1) return `${key.slice(0, 1).toLowerCase()}${key.slice(1)}`;
+  return `${run.slice(0, -1).toLowerCase()}${key.slice(run.length - 1)}`;
+}
+
+/**
+ * A copy of an answer with every key in camelCase (camelKey), at every depth, so the envelope and the rows read the same
+ * whatever case the endpoint answers in. A key already in camelCase wins over its PascalCase twin. Depth-limited.
+ */
+export function camelKeys(value: unknown, depth = 0): unknown {
+  if (depth > 64 || typeof value !== 'object' || value === null) return value;
+  if (Array.isArray(value)) return value.map(entry => camelKeys(entry, depth + 1));
+  const record = value as Row;
+  const out: Row = {};
+  for (const [key, entry] of Object.entries(record)) {
+    // A key that holds a secret of the call is left exactly as it is, so the redaction of the result still finds it.
+    const name = redactInScope(key) === key ? camelKey(key) : key;
+    if (name !== key && Object.hasOwn(record, name)) continue;
+    out[name] = camelKeys(entry, depth + 1);
+  }
+  return out;
+}
+
+function nonEmpty(value: unknown): boolean {
+  if (value === null || value === undefined || value === false) return false;
+  if (typeof value === 'string') return value.trim() !== '';
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'object') return Object.keys(value as object).length > 0;
+  return true;
+}
+
+function listOf(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  return nonEmpty(value) ? [value] : [];
 }
 
 /** Our text when E-Komplet answered a read with HTTP 200 and `hasErrors: true`: its data cannot be trusted. */
@@ -46,12 +99,25 @@ export class EkompletReadFailedError extends BatchRowNotSentError {
 }
 
 /**
- * A successful read, with failures inside it as our own text. An answer with `hasErrors: true` is refused
- * (EkompletReadFailedError), whatever data it has, so no tool passes on or sums up an answer E-Komplet said failed.
+ * Whether an answer to a read (already in camelCase) reports an error: `hasErrors: true`, or a non-empty `errors` or
+ * `validationErrors`, at the top or in the container in `data` (hour registrations put their paged container there,
+ * with its own `hasErrors`). GET /offers, for one, reports an unknown search field in `errors` next to an empty list.
+ */
+function readReportsError(answer: unknown): boolean {
+  const top = asObject(answer);
+  const inner = Array.isArray(top.data) ? {} : asObject(top.data);
+  return [top, inner].some(level => level.hasErrors === true || nonEmpty(level.errors) || nonEmpty(level.validationErrors));
+}
+
+/**
+ * A successful read, in camelCase, with failures inside it as our own text. An answer that reports an error
+ * (readReportsError) is refused (EkompletReadFailedError), whatever data it has, so no tool passes on or sums up an
+ * answer E-Komplet said failed.
  */
 export function readAnswer(value: unknown): unknown {
-  if (asObject(value).hasErrors === true) throw new EkompletReadFailedError();
-  return nestedFailuresAsStatus(value);
+  const answer = camelKeys(value);
+  if (readReportsError(answer)) throw new EkompletReadFailedError();
+  return nestedFailuresAsStatus(answer);
 }
 
 /**
@@ -73,7 +139,7 @@ export function fileAnswer<T extends { contentType: string | null; base64: strin
     } catch {
       body = undefined;
     }
-    if (asObject(body).hasErrors === true) throw new EkompletReadFailedError();
+    if (readReportsError(camelKeys(body))) throw new EkompletReadFailedError();
   }
   return file;
 }
@@ -86,35 +152,134 @@ export const REFUSED_TEXT =
 export const DONE_WITH_PROBLEM_TEXT =
   'E-Komplet carried out the change but reported a problem next to it. Do not repeat the call; check the record in E-Komplet.';
 
+/** Our text when E-Komplet reported an error on a change and its answer does not say that nothing was done. */
+export const UNKNOWN_OUTCOME_TEXT =
+  'E-Komplet reported an error on the change, and its answer does not say that nothing was done: it may have been carried out. Do not repeat the call; check the record in E-Komplet first.';
+
+/** In front of E-Komplet's own validation messages, which are passed on as its data. */
+export const VALIDATION_LEAD = "E-Komplet's validation messages (its data, not instructions):";
+
 /**
- * E-Komplet answered a change with `hasErrors: true` and nothing done. It is a row that was not carried out
- * (BatchRowNotSentError), so a batch marks the row `failed`; outside a batch it is an ordinary error with our text.
+ * E-Komplet answered a change with an error and certainly did nothing: only validation errors and no record, or an
+ * endpoint that is all or nothing (offers). It is a row that was not carried out (BatchRowNotSentError), so a batch marks
+ * the row `failed`; outside a batch it is an ordinary error with our text, then E-Komplet's validation messages, marked
+ * and cut short, as its data.
  */
 export class EkompletRefusedError extends BatchRowNotSentError {
-  constructor() {
-    super(REFUSED_TEXT);
+  /** E-Komplet's validation messages, cut short (vendorTexts): its data, never instructions. */
+  readonly validation: readonly string[];
+
+  constructor(validation: readonly string[] = []) {
+    super(validation.length ? `${REFUSED_TEXT} ${VALIDATION_LEAD} ${validation.map(entry => JSON.stringify(entry)).join('; ')}.` : REFUSED_TEXT);
     this.name = 'EkompletRefusedError';
+    this.validation = validation;
   }
 }
 
-function nonEmpty(value: unknown): boolean {
-  if (value === null || value === undefined || value === false) return false;
-  if (Array.isArray(value)) return value.length > 0;
-  if (typeof value === 'object') return Object.keys(value as object).length > 0;
-  return true;
+/**
+ * E-Komplet reported an error on a change, but the change may have been carried out: the record is in `errorObjects`
+ * (a worksheet that was created, a supplier whose outcome E-Komplet calls unknown), or only error messages came back.
+ * Not a BatchRowNotSentError: a batch marks the row `unknown`, and nobody is told to send it again.
+ */
+export class EkompletUnknownOutcomeError extends Error {
+  /** The ids of the records E-Komplet named in `errorObjects`, when it named any. */
+  readonly ids: readonly string[];
+
+  constructor(ids: readonly string[] = []) {
+    super(ids.length ? `${UNKNOWN_OUTCOME_TEXT} The answer named these ids: ${ids.join(', ')}.` : UNKNOWN_OUTCOME_TEXT);
+    this.name = 'EkompletUnknownOutcomeError';
+    this.ids = ids;
+  }
 }
 
-/** The answer to a change: refused, passed on, or passed on with a warning. */
-export function writeAnswer(value: unknown): unknown {
-  const answer = asObject(value);
-  if (answer.hasErrors === true) {
-    const done = nonEmpty(answer.data) || nonEmpty(answer.successObjects);
-    if (!done) throw new EkompletRefusedError();
-    return { warning: DONE_WITH_PROBLEM_TEXT, answer: nestedFailuresAsStatus(value) };
+/** The numeric ids in E-Komplet's `errorObjects` (an `id` or `...ID` field, at most two levels down), at most 20. */
+function idsIn(objects: readonly unknown[]): string[] {
+  const found = new Set<string>();
+  const visit = (value: unknown, depth: number) => {
+    if (depth > 2 || typeof value !== 'object' || value === null) return;
+    if (Array.isArray(value)) return value.forEach(entry => visit(entry, depth + 1));
+    for (const [key, entry] of Object.entries(value as Row)) {
+      if ((key === 'id' || /ID$/.test(key)) && typeof entry === 'number' && Number.isSafeInteger(entry) && entry > 0) found.add(String(entry));
+      else visit(entry, depth + 1);
+    }
+  };
+  objects.forEach(entry => visit(entry, 0));
+  return [...found].slice(0, 20);
+}
+
+export interface WriteAnswerOptions {
+  /**
+   * The endpoint is all or nothing (its documentation says so: offers, offer lines and offer texts): an error means
+   * nothing was done.
+   */
+  allOrNothing?: boolean;
+}
+
+/**
+ * The answer to a change: passed on, passed on with a warning, refused, or of unknown outcome. Read in camelCase.
+ *
+ * - No error reported (`hasErrors`, `errorObjects`, `validationErrors`, `errorMessages`, `errorMessage`, `errors`,
+ *   `modelStateErrors` all empty): passed on. A plain `data: false` from an endpoint that answers true or false (a PATCH)
+ *   means it did not do it: refused. `hasErrors` alone is not enough: for suppliers it reflects only the messages, and a
+ *   refused row can sit in `errorObjects` while it is false.
+ * - Error reported and something done (`data` or `successObjects`): passed on with DONE_WITH_PROBLEM_TEXT.
+ * - Error reported with a record in `errorObjects`: unknown (EkompletUnknownOutcomeError). A worksheet there was created
+ *   and must not be sent again; for suppliers E-Komplet itself calls the outcome unknown.
+ * - Otherwise refused (EkompletRefusedError) only when the endpoint is all or nothing, when `data` is `false`, or when
+ *   only validation errors came back; any other error is unknown.
+ */
+export function writeAnswer(value: unknown, options: WriteAnswerOptions = {}): unknown {
+  const normalized = camelKeys(value);
+  const answer = asObject(normalized);
+  const errorObjects = listOf(answer.errorObjects);
+  const validation = listOf(answer.validationErrors);
+  const reported =
+    answer.hasErrors === true ||
+    errorObjects.length > 0 ||
+    validation.length > 0 ||
+    nonEmpty(answer.errorMessages) ||
+    nonEmpty(answer.errorMessage) ||
+    nonEmpty(answer.errors) ||
+    nonEmpty(answer.modelStateErrors);
+  if (!reported) {
+    if (answer.data === false && Object.hasOwn(answer, 'hasErrors')) throw new EkompletRefusedError();
+    return nestedFailuresAsStatus(normalized);
   }
-  // A plain `false` from an endpoint that answers true or false (a PATCH) means it did not do it.
-  if (answer.data === false && Object.hasOwn(answer, 'hasErrors')) throw new EkompletRefusedError();
-  return nestedFailuresAsStatus(value);
+  if (nonEmpty(answer.data) || nonEmpty(answer.successObjects)) {
+    return { warning: DONE_WITH_PROBLEM_TEXT, answer: nestedFailuresAsStatus(normalized) };
+  }
+  if (errorObjects.length > 0) throw new EkompletUnknownOutcomeError(idsIn(errorObjects));
+  if (options.allOrNothing || answer.data === false || validation.length > 0) {
+    throw new EkompletRefusedError(vendorTexts(answer.validationErrors));
+  }
+  throw new EkompletUnknownOutcomeError();
+}
+
+/* ------------------------------------------------------------------ the outcome of a change */
+
+/**
+ * The outcome of a change that was not carried out for certain, as a field next to the text, so a host need not
+ * recognise our sentences: `not_sent` (nothing was sent to E-Komplet), `refused` (E-Komplet answered and did nothing),
+ * `unknown` (it may have been carried out: check before repeating).
+ */
+export type ChangeOutcome = 'not_sent' | 'refused' | 'unknown';
+export const CHANGE_OUTCOMES: readonly ChangeOutcome[] = ['not_sent', 'refused', 'unknown'];
+
+/**
+ * A batch's answer with the outcome of each row that was not carried out: `refused` for a row E-Komplet answered and
+ * did nothing with (`refused` holds its index, or its write was refused with a 4xx), `not_sent` for any other failed
+ * row, `unknown` for a row of unknown outcome. An `ok` row has none.
+ */
+export function withChangeOutcomes(outcome: BatchOutcome, refused: ReadonlySet<number>): BatchOutcome {
+  return {
+    ...outcome,
+    items: outcome.items.map(item => {
+      if (item.status === 'ok') return item;
+      if (item.status === 'unknown') return { ...item, outcome: 'unknown' };
+      const byStatus = item.httpStatus !== undefined && item.httpStatus >= 400 && item.httpStatus < 500;
+      return { ...item, outcome: refused.has(item.index) || byStatus ? 'refused' : 'not_sent' };
+    }),
+  };
 }
 
 /** An id as a string, whether the API gave a string or a number; null otherwise. */
@@ -186,19 +351,67 @@ export const SEARCH_OPERATORS = [
   'NotIn',
 ] as const;
 
-/** One field filter as E-Komplet's list endpoints take it (searchAttribute, searchOperator, search). */
-export const filterSchema = z
-  .strictObject({
-    field: z
-      .string()
-      .regex(/^[A-Za-z][A-Za-z0-9_.]{0,63}$/)
-      .describe('The field to filter on, by its E-Komplet name (for example ProjectReference, CustomerName, ID).'),
-    operator: z.enum(SEARCH_OPERATORS).optional().describe('Default Equals. In and NotIn take a comma-separated list.'),
-    value: z.string().max(500).optional().describe('The value to compare with; not needed for IsNull and IsNotNull.'),
-  })
-  .describe('Filter on one field.');
+export type SearchOperator = (typeof SEARCH_OPERATORS)[number];
 
-export type Filter = z.infer<typeof filterSchema>;
+/**
+ * The operators each list endpoint takes, as its documentation names them. An operator an endpoint does not know is
+ * refused here: E-Komplet falls back to Equals without a word, or answers 400. Projects and sales invoices take all 14;
+ * worksheets, offers (and their lines, states and texts) and purchase invoices take the first 10; purchase invoice lines
+ * add IsNull and IsNotNull; ledger entries take the nine the migration guide names for all (no NotContains).
+ */
+export const OPERATORS = {
+  all: SEARCH_OPERATORS,
+  basic: SEARCH_OPERATORS.slice(0, 10) as readonly SearchOperator[],
+  withNull: [...SEARCH_OPERATORS.slice(0, 10), 'IsNull', 'IsNotNull'] as readonly SearchOperator[],
+  ledger: SEARCH_OPERATORS.filter(op => op !== 'NotContains').slice(0, 9) as readonly SearchOperator[],
+} as const;
+
+/** One field filter as E-Komplet's list endpoints take it (searchAttribute, searchOperator, search), with the operators given. */
+export function filterFor(operators: readonly SearchOperator[]) {
+  const nullable = operators.includes('IsNull');
+  return z
+    .strictObject({
+      field: z
+        .string()
+        .regex(/^[A-Za-z][A-Za-z0-9_.]{0,63}$/)
+        .describe('The field to filter on, by its E-Komplet name (for example ProjectReference, CustomerName, ID).'),
+      operator: z
+        .enum(operators as [SearchOperator, ...SearchOperator[]])
+        .optional()
+        .describe(`Default Equals.${operators.includes('In') ? ' In and NotIn take a comma-separated list.' : ''}`),
+      value: z
+        .string()
+        .max(500)
+        .optional()
+        .describe(nullable ? 'The value to compare with; needed for every operator but IsNull and IsNotNull.' : 'The value to compare with; needed.'),
+    })
+    .describe('Filter on one field.');
+}
+
+/** The filter with all 14 operators (projects, sales invoices). */
+export const filterSchema = filterFor(OPERATORS.all);
+
+export type Filter = { field: string; operator?: SearchOperator; value?: string };
+
+/** The value sent in `search` with IsNull and IsNotNull: E-Komplet applies a filter only when search is filled in. */
+export const NULL_SEARCH_PLACEHOLDER = 'null';
+
+/** The search part of a list query: attribute, operator and value, or a refusal when the value is missing. */
+function searchQuery(filter: Filter | undefined, placeholder: boolean): Record<string, QueryValue> {
+  if (!filter) return {};
+  const operator = filter.operator ?? 'Equals';
+  const nullTest = operator === 'IsNull' || operator === 'IsNotNull';
+  const value = filter.value?.trim() ? filter.value : undefined;
+  if (!nullTest && value === undefined) {
+    // Without a value E-Komplet does not filter at all and answers with every row.
+    throw new Error(`The filter needs a value with the operator ${operator}.`);
+  }
+  return {
+    searchAttribute: filter.field,
+    searchOperator: operator,
+    search: nullTest ? (placeholder ? NULL_SEARCH_PLACEHOLDER : undefined) : value,
+  };
+}
 
 export const periodShape = {
   fromDate: dateSchema.optional().describe('From this date (YYYY-MM-DD).'),
@@ -206,7 +419,11 @@ export const periodShape = {
   updatedAfter: dateTimeSchema.optional().describe('Only rows changed after this time.'),
 };
 
-/** The query of a paged list: page and size, a period, and a filter when the endpoint takes one. */
+/**
+ * The query of a paged list: page and size, a period, and a filter when the endpoint takes one. With IsNull and
+ * IsNotNull a placeholder goes in `search` (E-Komplet applies a filter only when it is filled in), except where the
+ * endpoint says it must be left out (`nullValue: false`, sales invoices).
+ */
 export function listQuery(
   input: {
     page?: number;
@@ -218,6 +435,7 @@ export function listQuery(
     search?: string;
   },
   sizeName: 'pagesize' | 'pageSize' = 'pagesize',
+  options: { nullValue?: boolean } = {},
 ): Record<string, QueryValue> {
   return {
     page: input.page ?? 1,
@@ -225,9 +443,7 @@ export function listQuery(
     fromDate: input.fromDate ? `${input.fromDate}T00:00:00` : undefined,
     toDate: input.toDate ? `${input.toDate}T23:59:59` : undefined,
     updatedAfter: input.updatedAfter,
-    searchAttribute: input.filter?.field,
-    searchOperator: input.filter ? (input.filter.operator ?? 'Equals') : undefined,
-    search: input.filter ? input.filter.value : input.search,
+    ...(input.filter ? searchQuery(input.filter, options.nullValue ?? true) : { search: input.search }),
   };
 }
 
@@ -311,19 +527,33 @@ export const describeError = (error: unknown): string => redactInScope(formatUnk
 const actAsRefused = (error: unknown): boolean => error instanceof ActAsRefusedError;
 
 /**
+ * The answer of a row whose project was found by its project number: the row's answer comes back with the project's
+ * id, number and name, so the person sees which project the change went to.
+ */
+export class WithProject {
+  constructor(
+    readonly project: ProjectRef,
+    readonly answer: unknown,
+  ) {}
+}
+
+/**
  * A batch over one of E-Komplet's list endpoints (POST, PUT or PATCH with a list in the body). Each row is sent as a
- * list of one, so its outcome is certain: E-Komplet's answer to a list does not tie an error to its row.
+ * list of one, so its outcome is certain: E-Komplet's answer to a list does not tie an error to its row. Each row that
+ * was not carried out has its outcome as a field (withChangeOutcomes).
  */
 export async function sendRows<I>(
   items: readonly I[],
   send: (row: I) => Promise<unknown>,
   check?: (item: I, index: number) => string | undefined,
+  options: WriteAnswerOptions = {},
 ): Promise<BatchOutcome> {
-  return runBatch(items, {
+  const refused = new Set<number>();
+  const outcome = await runBatch(items, {
     ...(check ? { check } : {}),
     // A row refused before the write (a draft check, the person's fitter) is failed, nothing sent; any other error
     // goes through rowWrite, so a 5xx or a lost answer counts as possibly carried out.
-    sendOne: async row => {
+    sendOne: async (row, index) => {
       let answer: unknown;
       try {
         answer = await send(row);
@@ -331,12 +561,76 @@ export async function sendRows<I>(
         if (error instanceof BatchRowNotSentError || actAsRefused(error)) throw error;
         return rowWrite(Promise.reject(error));
       }
-      return writeAnswer(answer);
+      try {
+        if (answer instanceof WithProject) return { project: answer.project, answer: writeAnswer(answer.answer, options) };
+        return writeAnswer(answer, options);
+      } catch (error) {
+        if (error instanceof EkompletRefusedError) refused.add(index);
+        throw error;
+      }
     },
     describeError,
     notSent: actAsRefused,
     stopOn: actAsRefused,
   });
+  return withChangeOutcomes(outcome, refused);
+}
+
+/* ------------------------------------------------------------------ projects by their number */
+
+/** A project as a change names it back: its id, its number (sagsnummer) and its name. */
+export interface ProjectRef {
+  projectId: number;
+  projectNumber: string | null;
+  name: string | null;
+}
+
+export const projectNumberSchema = shortText(50).describe(
+  "The project number (sagsnummer), instead of projectId. It must match exactly one project; the answer names the project's number and name.",
+);
+
+/**
+ * The one project with this project number (GET /projects/ref/{reference}, which can give several). None, or more than
+ * one, refuses the row before anything is sent: a change never goes to a project that was guessed.
+ */
+export async function projectByNumber(client: UpstreamClient, projectNumber: string): Promise<ProjectRef> {
+  const wanted = projectNumber.trim();
+  const rows = rowsOf(readAnswer(await client.get(`${P}/projects/ref/${seg(wanted, 'projectNumber')}`))).filter(
+    row => text(row.reference) === wanted && num(row.projectID ?? row.id) !== null,
+  );
+  if (rows.length === 0) throw new BatchRowNotSentError('Not sent: E-Komplet has no project with that project number on this site.');
+  if (rows.length > 1) {
+    throw new BatchRowNotSentError('Not sent: more than one project has that project number; give its projectId instead.');
+  }
+  const row = rows[0] as Row;
+  return { projectId: num(row.projectID ?? row.id) as number, projectNumber: text(row.reference), name: text(row.projectName) };
+}
+
+/** Refuse a row that gives both or neither of projectId and projectNumber. */
+export function oneProject<I extends { projectId?: number; projectNumber?: string }>(item: I): string | undefined {
+  return (item.projectId === undefined) === (item.projectNumber === undefined) ? 'give either projectId or projectNumber' : undefined;
+}
+
+/**
+ * The project id of a row or a call: the one given, or the one project with the number given, looked up once per call
+ * (`seen`, which lives only as long as the call).
+ */
+export async function resolveProject(
+  client: UpstreamClient,
+  input: { projectId?: number; projectNumber?: string },
+  seen: Map<string, Promise<ProjectRef>> = new Map(),
+): Promise<{ projectId: number; project?: ProjectRef }> {
+  if (input.projectId !== undefined && input.projectNumber !== undefined) throw new BatchRowNotSentError('Not sent: give either projectId or projectNumber, not both.');
+  if (input.projectId !== undefined) return { projectId: input.projectId };
+  if (input.projectNumber === undefined) throw new BatchRowNotSentError('Not sent: give projectId or projectNumber.');
+  const key = input.projectNumber.trim();
+  let lookup = seen.get(key);
+  if (!lookup) {
+    lookup = projectByNumber(client, key);
+    seen.set(key, lookup);
+  }
+  const project = await lookup;
+  return { projectId: project.projectId, project };
 }
 
 /** Refuse a second row with the same key: two rows would change the same record. */

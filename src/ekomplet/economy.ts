@@ -4,6 +4,7 @@ import type { UpstreamClient } from './client.js';
 import {
   asObject,
   describeError,
+  EkompletRefusedError,
   idOf,
   listAll,
   num,
@@ -14,6 +15,7 @@ import {
   seg,
   text,
   uniqueBy,
+  withChangeOutcomes,
   writeAnswer,
   type Row,
 } from './api.js';
@@ -260,33 +262,49 @@ async function invoiceNow(client: UpstreamClient, invoiceId: number): Promise<Ro
  * as a draft (`isDraft: true`) is deleted; anything else is refused before the delete is sent.
  */
 export async function deleteDraftInvoices(client: UpstreamClient, input: { items: Array<{ invoiceId: number }> }): Promise<BatchOutcome> {
-  return runBatch(input.items, {
+  const refused = new Set<number>();
+  const outcome = await runBatch(input.items, {
     check: uniqueBy(input.items, item => item.invoiceId, 'invoice'),
-    sendOne: async ({ invoiceId }) => {
+    sendOne: async ({ invoiceId }, index) => {
       const invoice = await invoiceNow(client, invoiceId);
       if (!invoice) throw new BatchRowNotSentError(NO_INVOICE);
       if (invoice.isDraft !== true) throw new BatchRowNotSentError(NOT_DRAFT);
-      writeAnswer(await rowWrite(client.delete(`${P}/invoices`, { invoiceIDs: [invoiceId] })));
+      const answer = await rowWrite(client.delete(`${P}/invoices`, { invoiceIDs: [invoiceId] }));
+      noteRefusal(refused, index, () => writeAnswer(answer));
       return { invoiceId: String(invoiceId), deleted: true };
     },
     describeError,
   });
+  return withChangeOutcomes(outcome, refused);
+}
+
+/** Runs `read`; when it throws EkompletRefusedError, the row's index is noted as refused (E-Komplet did nothing). */
+function noteRefusal(refused: Set<number>, index: number, read: () => unknown): void {
+  try {
+    read();
+  } catch (error) {
+    if (error instanceof EkompletRefusedError) refused.add(index);
+    throw error;
+  }
 }
 
 /** Delete lines of draft invoices: each line's invoice is read just before, and must be a draft. */
 export async function deleteDraftInvoiceLines(client: UpstreamClient, input: { items: Array<{ lineId: number }> }): Promise<BatchOutcome> {
-  return runBatch(input.items, {
+  const refused = new Set<number>();
+  const outcome = await runBatch(input.items, {
     check: uniqueBy(input.items, item => item.lineId, 'line'),
-    sendOne: async ({ lineId }) => {
+    sendOne: async ({ lineId }, index) => {
       const lines = rowsOf(readAnswer(await client.get(`${P}/invoicelines/${seg(lineId, 'lineId')}`)));
       const line = lines.find(row => num(row.id) === lineId);
       const invoiceId = line ? num(line.invoiceID) : null;
       if (!line || invoiceId === null) throw new BatchRowNotSentError('Not deleted: E-Komplet has no invoice line with that id on this site.');
       const invoice = await invoiceNow(client, invoiceId);
       if (!invoice || invoice.isDraft !== true) throw new BatchRowNotSentError(NOT_DRAFT);
-      writeAnswer(await rowWrite(client.delete(`${P}/invoicelines`, [lineId])));
+      const answer = await rowWrite(client.delete(`${P}/invoicelines`, [lineId]));
+      noteRefusal(refused, index, () => writeAnswer(answer));
       return { lineId: String(lineId), invoiceId: String(invoiceId), deleted: true };
     },
     describeError,
   });
+  return withChangeOutcomes(outcome, refused);
 }

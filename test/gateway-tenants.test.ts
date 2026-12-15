@@ -208,6 +208,8 @@ const SAMPLES: Record<string, Sample> = {
   list_employees: { input: { employeeId: 4 } },
   list_customers: { input: { customerNumber: 1001 } },
   list_suppliers: { input: { supplierId: 8 } },
+  find_customers: { input: { query: 'Demobyg' } },
+  find_suppliers: { input: { query: 'Demogrossisten' } },
   list_contacts: { input: { customerId: 3 } },
   list_addresses: { input: { supplierId: 8 } },
   list_invoices: { input: { filter: { field: 'Status', value: 'Ikke betalt' } } },
@@ -281,6 +283,7 @@ function sampleReply(path: string): unknown {
   if (tail === '/api/v4/projects/search') return { data: [{ projectID: 1, fitterHours: [] }], total: 1 };
   if (tail === '/api/v4/fitterhours/query') return { data: { data: [{ id: 9, fitterID: 4, projectID: 1, hours: 7.5, date: '2026-11-23T00:00:00' }] } };
   if (tail === '/api/v4/invoicelines/7') return { data: [{ id: 7, invoiceID: 5, itemName: 'Montage', amount: 2, unitPrice: 650 }], total: 1 };
+  if (tail === '/api/v4/worksheets/3') return { data: [{ id: 3, startDate: '2026-11-23T00:00:00', statusEnum: 'NotStarted' }], total: 1 };
   if (tail === '/api/v4/offers/lines/11') return { data: [{ id: 11, offerID: 2, unitCount: 10, salesPrice: 12.5 }] };
   if (tail === '/api/v4/projects/budgets/1') return { successObjects: [{ projectBudget: { projectBudgetID: 17, projectBudgetCostResponseDTO: { materials: 1000 } } }] };
   return { data: [], hasErrors: false };

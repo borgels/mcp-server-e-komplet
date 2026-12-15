@@ -13,7 +13,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [E-Komple
 
 E-Komplet's external API takes an API key and the name of the customer's site (`sitename`) on every request. A user with the role Ledelse, Administrator or Bogholder creates the key in E-Komplet, chooses per data area whether it may read, create, change or delete, and gives it an expiry date ([E-Komplet: adgang til API](https://e-komplet.dk/wikiekomplet/adgang-til-api/)). Give the key only the areas the people using it need. The API has no users of its own, so every call runs with the rights of the key.
 
-The "my" tools (`list_my_worksheets`, `list_my_hours`, `register_my_hours`) need a person: a host passes the verified email in `actAs`, and the server finds the one active employee (montør) in E-Komplet with that email. Without one, or when no active employee has it, the call is refused and nothing is sent. Every other tool, reads and changes alike, goes as the key.
+The "my" tools (`list_my_worksheets`, `list_my_hours`, `register_my_hours`, `update_my_hours`) need a person: a host passes the verified email in `actAs`, and the server finds the one active employee (montør) in E-Komplet with that email. Without one, or when no active employee has it, the call is refused and nothing is sent. Every other tool, reads and changes alike, goes as the key.
 
 ## E-Komplet's official MCP server
 
@@ -21,11 +21,13 @@ E-Komplet has no MCP server of its own, and none from the community was found (s
 
 ## Tools
 
-Lists are read one page at a time (`page`, `pageSize` up to 1,000) and most take a period (`fromDate`, `toDate`) and a filter on one field (`filter: { field, operator, value }`), as the API does.
+Lists are read one page at a time (`page`, `pageSize` up to 1,000) and most take a period (`fromDate`, `toDate`) and a filter on one field (`filter: { field, operator, value }`), as the API does. Each list takes only the operators its endpoint knows (all 14 on projects and sales invoices; Equals to LessThanOrEqual on worksheets, offers and purchase invoices; those and IsNull/IsNotNull on purchase invoice lines; nine on ledger entries), and a filter needs a value except with IsNull and IsNotNull: E-Komplet silently ignores an unknown operator or a filter without a value and answers with every row. Budgets cannot be filtered on a field.
+
+Tools that change something on a project (`register_hours`, `register_my_hours`, `update_hours`, `update_my_hours`, `create_worksheets`, `add_project_items`, `upload_project_document`) and `get_project_documentation` and `list_project_quality_forms` take the project number people use (`projectNumber`) instead of the id. It must match exactly one project, or nothing is sent; the answer names the project's number and name.
 
 | Tool | Purpose |
 |---|---|
-| `ekomplet_get_site_info` | The company on this E-Komplet site: name, CVR, address and contact details. |
+| `ekomplet_get_site_info` | The company on this E-Komplet site: name, CVR, address and contact details. The logo and the company's bank details are left out. |
 | `ekomplet_list_setup` | Read one of the site's setup lists, or one entry by id: project groups, price groups, profit groups (avancegrupper), employee categories (montørkategorier), cost codes (arter), cost code templates, sum cost codes (sumarter), departments, carriers (bærere), purposes (formål), financial years, calendar categories, worksheet status templates, roles, or the kinds of deleted records. |
 | `ekomplet_get_user_roles` | The roles one E-Komplet user has. |
 | `ekomplet_list_projects` | Projects (sager), all kinds, closed and work in progress included, one page at a time. |
@@ -34,20 +36,22 @@ Lists are read one page at a time (`page`, `pageSize` up to 1,000) and most take
 | `ekomplet_get_project_budget` | A project's budget (cost and sales, salary and sales budget lines) and its latest expected values (forventede værdier), optionally with the history of the expected values. |
 | `ekomplet_get_project_economy` | One project's economy in a fixed form: budget hours against registered hours (and how many are not billed yet), expected turnover, purchases and labour, cost and sales budget, coverage (dækningsgrad), and how many invoices, purchase invoices and worksheets it has. |
 | `ekomplet_find_projects_over_budget` | Open projects whose registered hours have reached a share of their budget hours (default 100 %), most over first: for "which projects are over the hours?". |
-| `ekomplet_get_project_documentation` | The project's documentation as one file (base64), as E-Komplet gives it. |
+| `ekomplet_get_project_documentation` | The project's documentation as one file (base64), as E-Komplet gives it, by project id or project number. |
 | `ekomplet_list_deleted` | Projects or hour registrations deleted in E-Komplet in a period: for keeping a report or another system in step. |
 | `ekomplet_list_worksheets` | Worksheets (arbejdssedler: the jobs and service visits on projects), one page at a time, with status, employee, work address and contact. |
 | `ekomplet_get_worksheet` | One worksheet, optionally with its secondary statuses (the yes/no marks the site has set up). |
-| `ekomplet_list_my_worksheets` | The person's own worksheets: those where they are the employee, in a period (default this calendar year, not the financial year; for a financial year give its dates from ekomplet_list_setup financial_years). |
+| `ekomplet_list_my_worksheets` | The person's own worksheets: those where they are the responsible employee, in a period (default this calendar year, not the financial year; for a financial year give its dates from ekomplet_list_setup financial_years). The server reads the period and keeps only the person's own rows. |
 | `ekomplet_list_calendar_events` | Calendar events (planned visits and appointments) in a period, one page at a time, or one event by id. |
 | `ekomplet_list_hours` | Hour registrations in a period (default this calendar year, not the financial year; for a financial year give its dates from ekomplet_list_setup financial_years), one page at a time: employee, project, category, hours, approval, cost codes and costs. |
-| `ekomplet_get_hours` | Hour registrations by id (up to 200), or by free text in a period. |
+| `ekomplet_get_hours` | Hour registrations by id (up to 200; every year is searched), or by free text in a period. |
 | `ekomplet_summarize_hours` | Hours in a period added up per employee or per project, largest first, with how many are not approved yet. |
 | `ekomplet_find_missing_hours` | Employees in planning (or in the week overview) whose registered hours in a period are under a minimum, fewest first: for "who has not handed in their hours for week 48?". |
 | `ekomplet_list_my_hours` | The person's own hour registrations in a period: each registration (id, day, project, hours, note, approved) and the sum per project. |
 | `ekomplet_list_employees` | Employees (montører and others) with number, contact, position, start and end date, and whether they are in planning; or one by id. |
 | `ekomplet_list_customers` | Customers (debitorer), one page at a time; or one by id or by customer number. |
 | `ekomplet_list_suppliers` | Suppliers (kreditorer, also wholesalers and subcontractors), one page at a time with free text; or one by id. |
+| `ekomplet_find_customers` | Find customers by part of their name, their CVR number or their phone number, in a fixed form: id, customer number, name, CVR, phone, email, balance and whether they are blocked. |
+| `ekomplet_find_suppliers` | Find suppliers by part of their name or number, their CVR number or their phone number, in a fixed form: id, number, name, CVR, phone and email; never bank details. |
 | `ekomplet_list_contacts` | Contact people: of a customer, a project or a worksheet, one by id, or all. |
 | `ekomplet_list_addresses` | Addresses: of a customer, a supplier, a project or a worksheet, one by id, or all. |
 | `ekomplet_list_invoices` | Sales invoices, credit notes, on-account (aconto) and final invoices, drafts (fakturagrundlag) included, one page at a time: amounts, due date, payment status (Ikke betalt, Delvist betalt, Betalt), overdue, reminders and the project. |
@@ -61,42 +65,42 @@ Lists are read one page at a time (`page`, `pageSize` up to 1,000) and most take
 | `ekomplet_list_offer_lines` | Offer lines: of one offer, in a period, filtered on one field, or one line by id. |
 | `ekomplet_list_offer_states` | The status history of offers (sent, accepted, rejected and the like): of one offer, in a period, or filtered on one field. |
 | `ekomplet_list_offer_texts` | The title, description and note of offers: of one offer, in a period, or filtered on one field. |
-| `ekomplet_list_purchase_invoices` | Purchase invoices (købsfakturaer from wholesalers and subcontractors), one page at a time; or one by id. |
+| `ekomplet_list_purchase_invoices` | Purchase invoices (købsfakturaer from wholesalers and subcontractors), one page at a time; or one by id. The supplier's bank details are left out. |
 | `ekomplet_list_purchase_invoice_lines` | Purchase invoice lines (the items bought, with prices and projects), one page at a time, filtered on one field. |
 | `ekomplet_list_accounts` | The chart of accounts (finanskonti) with balances on a date, optionally with sub-accounts; one account by its number (kontonummer) on a date; or one account by id (its current balance). |
 | `ekomplet_list_ledger_entries` | Ledger entries (finansposteringer) in a period, one page at a time. |
-| `ekomplet_list_budgets` | The financial budgets (per account and period, with department, carrier and purpose), one page at a time; or one by id. |
+| `ekomplet_list_budgets` | The financial budgets (per account and period, with department, carrier and purpose), one page at a time; or one by id. The period filters on the start date only. |
 | `ekomplet_list_subscriptions` | Subscriptions (abonnementer: service agreements invoiced on a schedule), optionally for one customer; or one by id. |
 | `ekomplet_list_catalogs` | The wholesalers' item catalogs on the site. |
 | `ekomplet_find_items` | Find catalog items by exact EAN numbers and/or item numbers, with catalog and price. |
 | `ekomplet_list_standard_lines` | The standard lines (standardvarer) of the site, or those of one project group. |
-| `ekomplet_list_project_quality_forms` | A project's quality forms (KS-skemaer) with their answers, by project id or project number; or only their metadata, one page at a time. |
+| `ekomplet_list_project_quality_forms` | A project's quality forms (KS-skemaer) with their answers, by project id or project number; or only their metadata, one page at a time (by id or number). |
 | `ekomplet_get_quality_form` | One quality form (KS-skema) with its answers, by its record id. |
 | `ekomplet_get_quality_report_pdf` | Quality reports as PDF (base64): one form by record id, or every form of a project by project number, for the handover. |
 | `ekomplet_create_project` *(write)* | Create a project (sag): customer, type, name, description, dates, group, manager, address, contact, and optionally its first worksheets. |
 | `ekomplet_update_project` *(write)* | Change fields on a project; only the fields given change. |
 | `ekomplet_update_project_description` *(write)* | Replace a project's description. |
-| `ekomplet_add_project_items` *(write)* | Add item lines (materials) to a project, optionally tied to a purchase invoice. |
-| `ekomplet_upload_project_document` *(write)* | Attach a file (photo, PDF) to a project's documentation, as base64, at most 10 MB. |
+| `ekomplet_add_project_items` *(write)* | Add item lines (materials) to a project, by project id or number, optionally tied to a purchase invoice. |
+| `ekomplet_upload_project_document` *(write)* | Attach a file to a project's documentation, by project id or number, as base64, at most 10 MB: photos, PDFs, office documents, text files and drawings (dwg, dxf). The file name has no folder, and the MIME type must fit its extension. |
 | `ekomplet_add_project_budget` *(write)* | Add budget to a project: cost (materials and two of hour rate, total hours and piece work; E-Komplet works out the third), sales (materials, salary, miscellaneous), and miscellaneous or supplier budget lines. |
 | `ekomplet_update_project_budget` *(write)* | Change a project's budget totals. |
-| `ekomplet_create_worksheets` *(write, batch)* | Create up to 100 worksheets (jobs) on projects, optionally each with a calendar event. |
-| `ekomplet_update_worksheets` *(write, batch)* | Change up to 100 worksheets: employee, date, status (not started, in progress, partially completed), description, address, contact or cost code. |
+| `ekomplet_create_worksheets` *(write, batch)* | Create up to 100 worksheets (jobs) on projects, by project id or number, optionally each with a calendar event. |
+| `ekomplet_update_worksheets` *(write, batch)* | Change up to 100 worksheets: employee, date, status (not started, in progress, partially completed), description, address, contact or cost code. Each is read just before; its start date and status are sent as they are unless new ones are given, and a completed, closed or exported worksheet is not changed. |
 | `ekomplet_set_worksheet_statuses` *(write, batch)* | Set secondary statuses (yes/no marks) on worksheets. |
-| `ekomplet_register_hours` *(write, batch)* | Register up to 200 hour registrations for employees on projects, for example a week of hours. |
+| `ekomplet_register_hours` *(write, batch)* | Register up to 200 hour registrations for employees on projects, by project id or number, for example a week of hours. |
 | `ekomplet_update_hours` *(write, batch)* | Correct up to 200 existing hour registrations by id. |
-| `ekomplet_register_my_hours` *(write, batch)* | Register the person's own hours on projects (up to 50 rows), as their own employee in E-Komplet, found by their email. |
+| `ekomplet_register_my_hours` *(write, batch)* | Register the person's own hours on projects (up to 50 rows), by project id or number, as their own employee in E-Komplet, found by their email. |
 | `ekomplet_update_my_hours` *(write, batch)* | Correct the person's own hour registrations (up to 50) by id, from ekomplet_list_my_hours: hours, day, project, note or cost code. |
 | `ekomplet_create_employee` *(write)* | Create an employee (montør or other) with number, name, start date and contact details. |
-| `ekomplet_update_employee` *(write)* | Change an employee's number, name, dates, contact details, position or planning marks. |
+| `ekomplet_update_employee` *(write)* | Change an employee's number, name, dates, contact details, position or planning marks; only the fields given change. |
 | `ekomplet_create_customer` *(write)* | Create a customer (debitor) with name, CVR, EAN, contact details, payment terms and address. |
 | `ekomplet_create_supplier` *(write)* | Create a supplier (kreditor): name, CVR, contact details, payment terms, address, and whether it is a subcontractor. |
-| `ekomplet_save_contact` *(write)* | Create a contact person on a customer or a supplier, or change one by id. |
-| `ekomplet_create_project_invoice` *(write)* | Create a draft sales invoice (fakturagrundlag) for a project by its project number, from what is ready to invoice. |
+| `ekomplet_save_contact` *(write)* | Create a contact person on a customer or a supplier, or change one by id; a change keeps the name, phone and email it does not give. |
+| `ekomplet_create_project_invoice` *(write)* | Create a draft sales invoice (fakturagrundlag) for a project by its project number, from what is ready to invoice. When E-Komplet reports an error, the project's draft invoices are given, because the invoice may exist. |
 | `ekomplet_update_invoice_texts` *(write)* | Change the texts on a draft sales invoice (fakturagrundlag): work description, project description, billing note and work notes. |
 | `ekomplet_set_invoice_requisition_number` *(write)* | Set or clear the requisition number (rekvisitionsnummer) on a draft invoice; E-Komplet changes it only on a draft. |
 | `ekomplet_add_invoice_lines` *(write, batch)* | Add up to 200 lines to draft invoices (fakturagrundlag). |
-| `ekomplet_update_invoice_lines` *(write, batch)* | Change up to 200 lines of draft invoices (fakturagrundlag). |
+| `ekomplet_update_invoice_lines` *(write, batch)* | Change up to 200 lines of draft invoices (fakturagrundlag). The fields E-Komplet gives for a line, its item state and dimensions included, are sent back as they are; VAT type, EAN, ordering and catalog are not in E-Komplet's answer and must be given again when the line has them. |
 | `ekomplet_delete_invoice_lines` *(write, batch)* | Delete up to 100 lines of draft invoices. |
 | `ekomplet_delete_draft_invoices` *(write, batch)* | Delete up to 50 draft invoices (fakturagrundlag). |
 | `ekomplet_create_offer` *(write)* | Create an offer (tilbud) for a customer or a quick customer, as the offer editor does: the number comes from the site's series unless given, and price group, profit group and payment terms follow the customer. |
@@ -104,7 +108,7 @@ Lists are read one page at a time (`page`, `pageSize` up to 1,000) and most take
 | `ekomplet_update_offer_texts` *(write, batch)* | Set the title, description and note on up to 100 offers; an empty text clears it. |
 | `ekomplet_add_offer_lines` *(write, batch)* | Add up to 200 lines to offers: work, items, standard items, subcontracts, free text, headers, blank lines and subtotals. |
 | `ekomplet_update_offer_lines` *(write, batch)* | Change up to 200 offer lines by id. |
-| `ekomplet_save_budget` *(write)* | Create a financial budget for an account and a period, or change one by id: amount, account, department, carrier and purpose. |
+| `ekomplet_save_budget` *(write)* | Create a financial budget for an account and a period, or change one by id: amount, account, department, carrier and purpose. A change reads the budget first and changes only the fields given. |
 | `ekomplet_save_dimension` *(write)* | Create a department, carrier (bærer) or purpose (formål), or change or deactivate one by id. |
 | `ekomplet_create_cost_codes` *(write)* | Create cost codes (arter), sum cost codes (sumarter) or a cost code template. |
 | `ekomplet_create_units` *(write)* | Create units the site measures in (stk., meter, timer); all or none. |
@@ -113,33 +117,34 @@ Lists are read one page at a time (`page`, `pageSize` up to 1,000) and most take
 ### Guard rails
 
 - **Drafts only.** A sales invoice or an invoice line is deleted or changed only while the invoice is a draft (fakturagrundlag): the server reads the invoice just before and sends nothing for one that is booked or sent.
-- **No bank details.** `create_supplier` has no bank fields (IBAN, account, payment type): who receives money is never chosen through this server. No tool moves money.
-- **A change keeps what it does not name.** An hour registration, an invoice line, an offer line and a project budget are read just before a change, and only the fields given change.
+- **No bank details.** `create_supplier` has no bank fields (IBAN, account, payment type): who receives money is never chosen through this server. No tool moves money. Bank details are also left out of what the tools read (`get_site_info`, `list_purchase_invoices`, `find_suppliers`).
+- **A change keeps what it does not name.** An hour registration, an invoice line, an offer line, a project budget, a worksheet, an employee, a contact and a financial budget are read just before a change, and only the fields given change. An hour registration is found by id in every year, so one from last year can be corrected in January.
+- **Projects by number.** A project number must match exactly one project; none or several, and nothing is sent.
 - **The person's own hours.** `register_my_hours` takes no hour rate, and `update_my_hours` changes only the person's own registrations that are not approved yet.
 - **Salary stays as it is.** `update_employee` reads the employee first and keeps salary, user and planning fields; it cannot change them.
-- **Errors in a 200 answer.** E-Komplet often answers HTTP 200 with `hasErrors`. A read with it is always an error, so no overview is built on a failed answer; a change where nothing was done is an error, and one where part was done says so. The vendor's text is never passed on.
+- **Errors in a 200 answer.** E-Komplet often answers HTTP 200 with an error in the body, and some endpoints (customers, offers, purchase invoices) answer in PascalCase (`HasErrors`, `Data`); every answer is read in camelCase, and every list in an answer the tools pass on is too. A read with `hasErrors`, a non-empty `errors` or `validationErrors`, also inside the hour container, is always an error, so no overview is built on a failed answer. A change is:
+  - **refused** (nothing done) when only validation errors came back, when `data` is `false`, or on an endpoint that is all or nothing (offers, offer lines, offer texts);
+  - of **unknown** outcome when the record is in `errorObjects` (a worksheet there was created and must not be sent again; for suppliers E-Komplet itself calls the outcome unknown, also when `hasErrors` is false) or when only error messages came back;
+  - passed on **with a warning** when part was done.
+  E-Komplet's validation messages are passed on as its data: marked, at most 10 and each cut to 300 characters. Its other error texts (`errorMessage`, `errorMessages`) are never passed on.
+- **The outcome as a field.** A change that ends in an error carries `outcome` on the gateway result, and each batch row that was not carried out carries `outcome` too: `not_sent` (nothing was sent), `refused` (E-Komplet did nothing) or `unknown` (it may have been carried out; check before repeating). The texts say the same in words and are unchanged.
+- **The rate limit.** E-Komplet counts requests per key and minute and answers 429 with an empty body. A 429 without a Retry-After goes back at once (no quick retries that only use up the quota), and its text says to wait until the next minute; in a batch, the rows after it are not sent.
 
 ## What is deliberately not exposed
 
 - The bulk imports (customers, employees, employee categories, calculation templates, labour components, multi-level titles, associations): they replace data in bulk and are a one-time setup task done in E-Komplet.
-- The site logo in `get_site_info`.
+- The site logo and the company's bank details in `get_site_info`, and the supplier's bank details on purchase invoices.
 - Bank fields on suppliers (see above).
 
 ## What the API cannot do
 
 - Delete anything but draft invoices and their lines; projects, worksheets, hours, offers and customers cannot be deleted through the API.
 - Change a customer or a supplier after it is created, other than through the bulk import.
-- Tell which worksheets are ready to invoice; `create_project_invoice` makes the draft from what E-Komplet holds ready.
+- Give an overview of what is ready to invoice: each worksheet has `readyToBill` (`list_worksheets`), and `create_project_invoice` makes the draft from what E-Komplet holds ready.
 
 ## Quick start
 
-Requires Node.js 22 or later, an E-Komplet API key and the name of your site.
-
-```bash
-npx mcp-server-e-komplet
-```
-
-Or build from source:
+Requires Node.js 22 or later, an E-Komplet API key and the name of your site. The package is not published on npm; build it from source (or use the container image below):
 
 ```bash
 git clone https://github.com/borgels/mcp-server-e-komplet.git
@@ -148,12 +153,12 @@ npm ci
 npm run build
 ```
 
-Claude Code:
+Claude Code (from the cloned folder):
 
 ```bash
 claude mcp add ekomplet \
   --env EKOMPLET_API_KEY=<key> --env EKOMPLET_SITE_NAME=<site> \
-  -- npx -y mcp-server-e-komplet
+  -- node /path/to/mcp-server-e-komplet/dist/transports/stdio.js
 ```
 
 Claude Desktop (`claude_desktop_config.json`), or any client that launches stdio servers:
@@ -162,8 +167,8 @@ Claude Desktop (`claude_desktop_config.json`), or any client that launches stdio
 {
   "mcpServers": {
     "ekomplet": {
-      "command": "npx",
-      "args": ["-y", "mcp-server-e-komplet"],
+      "command": "node",
+      "args": ["/path/to/mcp-server-e-komplet/dist/transports/stdio.js"],
       "env": {
         "EKOMPLET_API_KEY": "<key>",
         "EKOMPLET_SITE_NAME": "<site>"
@@ -245,7 +250,7 @@ const result = await gateway.callTool('get_project', { projectId: 2314 }, { call
 - **Explicit credentials.** `apiKey` and `siteName` are required (`baseUrl` defaults to E-Komplet's address); a missing value throws when the gateway is created. A gateway never reads `EKOMPLET_API_KEY`, `EKOMPLET_SITE_NAME` or `EKOMPLET_BASE_URL` from the environment, so one tenant cannot silently fall back to the process's credentials. The stdio and HTTP transports still read them from the environment.
 - **Several tenants in one process.** Create one gateway per set of credentials. Each instance redacts error text, tool results and audit records with its own key only; no secret is kept in a process-wide registry, and a dropped instance releases its key.
 - **Instance policy from the host.** Pass `policy` to `createEkompletGateway`: `enableWrites` (default false), `disabledTools` (must name known tools) and `audit`, a function that receives each audit record instead of `EKOMPLET_AUDIT_LOG` (without it the instance writes no audit; a write tool does not run if the sink throws on its start record). An instance with `policy` reads none of `EKOMPLET_ENABLE_WRITES`, `EKOMPLET_DISABLED_TOOLS`, `EKOMPLET_AUDIT_LOG` or `EKOMPLET_ALLOW_CUSTOM_BASE_URL`, so tenants in one process can have different settings. Without `policy` the instance uses the environment, like the MCP server. Each call runs in a scope of its own, so a call made from inside another instance's call never inherits its policy, sink or redactor, and every audit record is redacted as a whole with the instance's own key before the sink sees it. The limits (`EKOMPLET_TIMEOUT_MS`, ...) are still read from the environment and apply to every gateway in the process. Per-user and per-tenant authorization is the host's job.
-- **Result format.** A successful `callTool` result has `structuredContent` and one text block: a short summary, a blank line, and the same data as compact JSON, as the MCP specification recommends (many clients read only the text). The JSON is built from the redacted result, so it holds exactly `structuredContent`. An error result has only its text (a batch in which every row failed also keeps its outcome per row in `structuredContent`), and, when the upstream API answered with an HTTP error, `failure: { httpStatus, requestId? }`: the status, and the vendor's request id from a response header (`REQUEST_ID_HEADERS` in `src/errors.ts`) only when it is a hex id of 8 to 64 characters (one run of hex digits, or groups of four or more joined by single hyphens, as in a UUID) and does not hold the shape of a personal number. A host can count failures from it without reading their text. Never the response body, the vendor's error code or message.
+- **Result format.** A successful `callTool` result has `structuredContent` and one text block: a short summary, a blank line, and the same data as compact JSON, as the MCP specification recommends (many clients read only the text). The JSON is built from the redacted result, so it holds exactly `structuredContent`. An error result has only its text (a batch in which every row failed also keeps its outcome per row in `structuredContent`), and, when the upstream API answered with an HTTP error, `failure: { httpStatus, requestId? }`: the status, and the vendor's request id from a response header (`REQUEST_ID_HEADERS` in `src/errors.ts`) only when it is a hex id of 8 to 64 characters (one run of hex digits, or groups of four or more joined by single hyphens, as in a UUID) and does not hold the shape of a personal number. A host can count failures from it without reading their text. Never the response body, the vendor's error code or message. An error result of a change tool also has `outcome`: `not_sent` (no write request was made), `refused` (E-Komplet answered its one write and did nothing) or `unknown` (the change may have been carried out); a batch row that was not carried out has the same field (`GatewayChangeOutcome`, `GATEWAY_CHANGE_OUTCOMES`).
 - **Answers in a fixed form.** A tool that declares an output form (`outputSchema` in the catalog and on `gateway.tools`, JSON Schema with an object root) returns its data as `structuredContent` in exactly that form: amounts as decimal strings with exactly two decimals and an ISO 4217 currency code (or integers in minor units, named so, also for a currency with 0 or 3 decimals), dates as ISO 8601, a value the vendor did not give as `null`. A host can list the form to its clients and check each answer against it. Over MCP the server checks the answer itself before it sends `structuredContent`; one that does not fit is never refused, it goes on as text only behind a note that the call succeeded, marked as an error for the protocol only (a client with the form refuses a successful answer without `structuredContent`). A tool without a form passes the vendor's data on as before.
 - **Act as a person.** A host that has verified the person a call is made for passes `actAs: { email, name? }` in the call context (`src/act-as.ts`). A handler reads it with `currentActAs()` and makes the call's changes as the person's own user in the system, found by that email (a header or a user field, as the vendor documents it). When the person has no single active user there, or the key may not act for others, the handler throws `ActAsRefusedError` and the result is an error with `actAsRefused` (`no_user`, `not_permitted`) and a fixed text: a change is never made as the key's own user instead. A malformed `actAs` refuses the call (`invalid`) before anything is sent. Whether a read also goes as the person is decided per server and written in its README. The server adds the email to no audit record, text or field of its own; data the system returns is passed on as it is. Only an absent `actAs` means no person (`null` is refused). Without `actAs` every call runs as the key's own user. E-Komplet's API has no users: the "my" tools find the person's own employee (montør) by the email and work on that employee's worksheets and hours; every other tool goes as the key.
 - **Changes in batch.** A batch tool changes many independent rows in one call (`src/batch.ts`): its input is `items`, 1 to 200 rows (`MAX_BATCH_ITEMS`; a tool may set a lower limit for its API, never a higher one). Every row is checked before anything is sent (its schema, then the tool's own check, such as two rows for the same record); one bad row and nothing is sent, and the error names the row (`items[3].price`). Where the API has a batch endpoint the rows go through it, split into the vendor's own chunk size; otherwise each row is its own request, at most 4 at a time (`BATCH_CONCURRENCY`). After a 401, 403 or 429 the rows not yet sent are not sent. The answer's `structuredContent` has `total`, `ok`, `failed`, `unknown` and `items`, one outcome per row by its `index`: `ok`, `failed` (certainly not carried out, with the reason: never sent, or its write request itself was refused with a 4xx other than 408) or `unknown` (a timeout, a 3xx, a 408 or a 5xx on the write, or any error from a request after the write: it may have been carried out, so check it before repeating it). A server marks the one request that writes a row with `rowWrite`; an error from any other request leaves the row `unknown`. The person to act as is resolved once, before the rows are sent. A result withheld by the key check says that the rows may have been carried out. The text says first what happened to the rows; it says that the call changed nothing only when every row failed, and only then is the result an error. The catalog marks a batch tool with `batch: { itemsField: 'items', maxItems, itemLogFields }`: `itemLogFields` names the fields of a row a host may log (ids, numbers, amounts; never free text), so a host can write one log line per row before it calls the tool and one outcome per row after it. For the host's permission check a batch is one call to one tool.

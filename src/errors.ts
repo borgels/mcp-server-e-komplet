@@ -216,7 +216,7 @@ const STATUS_HINTS: Record<number, string> = {
   401: 'The API key was rejected (invalid or expired). The server operator must renew EKOMPLET_API_KEY.',
   403: 'The API key has no access to this resource. Retrying will not help.',
   404: 'The object was not found, or the API key has no access to it. Check the ids.',
-  429: 'The upstream API is throttling requests. Wait and retry later.',
+  429: 'The upstream API is throttling requests. Wait and retry later. E-Komplet counts its limit per key and minute: wait until the next minute.',
 };
 
 /**
@@ -453,11 +453,75 @@ function failureList(value: unknown): unknown {
   return Array.isArray(value) ? value.map(failureEntry) : failureEntry(value);
 }
 
+/** The longest validation message passed on, in characters. */
+export const MAX_VENDOR_TEXT = 300;
+/** The most validation messages passed on from one answer. */
+export const MAX_VENDOR_TEXTS = 10;
+
+/** The text in a validation entry for our own part of it. */
+export const VALIDATION_ENTRY_TEXT = 'E-Komplet did not accept a value.';
+
+/**
+ * E-Komplet's text in one validation entry: a text, or the message of an object (`errorMessage`, `message`), with its
+ * field (`propertyName`, `field`) in front. Control characters are removed, whitespace collapsed, and the text is cut to
+ * MAX_VENDOR_TEXT characters. It is E-Komplet's data and is always passed on marked as such, never as our words.
+ */
+export function vendorText(value: unknown): string | undefined {
+  let found: string | undefined;
+  if (typeof value === 'string') {
+    found = value;
+  } else if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    const entries = Object.entries(value as Record<string, unknown>);
+    const pick = (...names: string[]) => {
+      for (const name of names) {
+        const hit = entries.find(([key, entry]) => key.toLowerCase() === name && typeof entry === 'string' && entry.trim() !== '');
+        if (hit) return hit[1] as string;
+      }
+      return undefined;
+    };
+    const message = pick('errormessage', 'message', 'description');
+    const field = pick('propertyname', 'field', 'membername');
+    found = message === undefined ? undefined : field === undefined ? message : `${field}: ${message}`;
+  }
+  if (found === undefined) return undefined;
+  const clean = found.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (clean === '') return undefined;
+  return clean.length > MAX_VENDOR_TEXT ? `${clean.slice(0, MAX_VENDOR_TEXT - 1)}…` : clean;
+}
+
+/**
+ * The texts of E-Komplet's validation messages (a list, one entry, or a map of field to messages), at most
+ * MAX_VENDOR_TEXTS of them, each cut short (vendorText).
+ */
+export function vendorTexts(value: unknown): string[] {
+  let entries: unknown[];
+  if (Array.isArray(value)) entries = value;
+  else if (typeof value === 'object' && value !== null) {
+    entries = Object.entries(value as Record<string, unknown>).flatMap(([field, messages]) =>
+      (Array.isArray(messages) ? messages : [messages]).map(message => (typeof message === 'string' ? `${field}: ${message}` : message)),
+    );
+  } else entries = value === null || value === undefined ? [] : [value];
+  return entries.map(vendorText).filter((entry): entry is string => entry !== undefined).slice(0, MAX_VENDOR_TEXTS);
+}
+
+/** Validation messages in a successful body: our own text, with E-Komplet's text next to it, marked as its data. */
+function validationList(value: unknown): unknown {
+  if (value === null || value === undefined) return value;
+  const list = Array.isArray(value) ? value : [value];
+  return list.slice(0, MAX_VENDOR_TEXTS).map(entry => {
+    const vendor = vendorText(entry);
+    return vendor === undefined ? failureEntry(entry) : { message: VALIDATION_ENTRY_TEXT, ekompletText: vendor };
+  });
+}
+
 /**
  * Copy of a successful body with every failure reported inside it reduced to
  * its HTTP status and our own text.
  *
- * - Every element of a failure list (`failures`, `failure`, `errors`,
+ * - `validationErrors` at any depth: each entry becomes our own text with
+ *   E-Komplet's message next to it as `ekompletText`, marked and cut short
+ *   (vendorText), at most MAX_VENDOR_TEXTS of them.
+ * - Every element of another failure list (`failures`, `failure`, `errors`,
  *   `error`, `warnings`), at any depth, becomes `{ status?, message }`: a
  *   numeric status is kept, and every other field, whatever its name, is
  *   dropped. Nothing below a failure list is kept.
@@ -493,7 +557,9 @@ export function nestedFailuresAsStatus(value: unknown, depth = 0, context = fals
   return Object.fromEntries(
     Object.entries(record).map(([key, entry]) => [
       key,
-      FAILURE_LISTS.has(key)
+      'validationErrors' === key
+        ? validationList(entry)
+        : FAILURE_LISTS.has(key)
         ? failureList(entry)
         : // A failure context holds through wrappers such as `data` below it.
           nestedFailuresAsStatus(entry, depth + 1, context || FAILURE_CONTEXTS.has(key)),
