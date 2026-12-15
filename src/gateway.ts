@@ -18,6 +18,7 @@ import { FUNCTIONS_VERSION, type FunctionId } from './functions.js';
 import {
   asBatchOutcome,
   auditRejectedCall,
+  changeOutcomeOf,
   EKOMPLET_TOOLS,
   executeTool,
   findTool,
@@ -26,6 +27,7 @@ import {
   type ToolDefinition,
   type UpstreamOperation,
 } from './tools/ekomplet.js';
+import { CHANGE_OUTCOMES, type ChangeOutcome } from './ekomplet/api.js';
 
 /**
  * Embeddable entry point (package export `./gateway`): an embedding host,
@@ -77,6 +79,14 @@ export type GatewayActAs = ActAs;
 export type GatewayActAsRefusal = ActAsRefusal;
 
 export type GatewayRiskLevel = 'read' | 'write' | 'destructive';
+/**
+ * The outcome of a change that ended in an error (GatewayToolResult.outcome), and of a batch row that was not carried
+ * out (GatewayBatchItemOutcome.outcome): `not_sent` (nothing was sent to E-Komplet), `refused` (E-Komplet answered and
+ * did nothing; it may be corrected and sent again) or `unknown` (it may have been carried out: check in E-Komplet before
+ * repeating). The text says the same in words; a host can go by this field instead.
+ */
+export type GatewayChangeOutcome = ChangeOutcome;
+export { CHANGE_OUTCOMES as GATEWAY_CHANGE_OUTCOMES };
 export type GatewayJsonValue = string | number | boolean | null | GatewayJsonValue[] | { [key: string]: GatewayJsonValue };
 export type GatewayJsonObject = { [key: string]: GatewayJsonValue };
 
@@ -117,6 +127,8 @@ export interface GatewayToolResult {
    * tells the person in its own words; the text is fixed and never holds the email.
    */
   actAsRefused?: GatewayActAsRefusal;
+  /** On an error result of a change tool only: what became of the change (see GatewayChangeOutcome). */
+  outcome?: GatewayChangeOutcome;
 }
 
 export type GatewayCallContext = CallContext;
@@ -402,7 +414,7 @@ function buildGateway(options: EkompletGatewayOptions, apiKey: string) {
       if (!parsed.success) {
         const reason = `Invalid input for ${name}: ${z.prettifyError(parsed.error)}`;
         await auditRejectedCall(tool.name, input, 'invalid input', context);
-        return errorResult(redactor.redact(reason));
+        return errorResult(redactor.redact(reason), undefined, tool.annotations.readOnlyHint ? undefined : 'not_sent');
       }
 
       const data = await executeTool(tool, client, parsed.data as Record<string, unknown>, context ?? undefined);
@@ -414,7 +426,7 @@ function buildGateway(options: EkompletGatewayOptions, apiKey: string) {
       return jsonResult(text, data);
     } catch (error) {
       if (error instanceof ActAsRefusedError) return actAsRefused(error.refusal);
-      return errorResult(formatUnknownError(error, redactor), failureMetadata(error));
+      return errorResult(formatUnknownError(error, redactor), failureMetadata(error), changeOutcomeOf(error));
     }
   }
 }
@@ -456,11 +468,12 @@ function withDataInText(result: GatewayToolResult): GatewayToolResult {
   };
 }
 
-function errorResult(text: string, failure?: GatewayFailure): GatewayToolResult {
+function errorResult(text: string, failure?: GatewayFailure, outcome?: GatewayChangeOutcome): GatewayToolResult {
   return {
     isError: true,
     content: [{ type: 'text', text }],
     ...(failure ? { failure } : {}),
+    ...(outcome ? { outcome } : {}),
   };
 }
 
@@ -469,10 +482,15 @@ function errorResult(text: string, failure?: GatewayFailure): GatewayToolResult 
  * still in the form of one (redaction can have changed it). Anything else is dropped, never passed on.
  */
 function withFailureInForm(result: GatewayToolResult): GatewayToolResult {
-  const { failure, actAsRefused: refusal, ...withoutRefusal } = result;
-  // The refusal stays only on an error result, and only as one of ours.
+  const { failure, actAsRefused: refusal, outcome, ...withoutRefusal } = result;
+  // The refusal stays only on an error result, and only as one of ours; so does the outcome of a change.
   const kept = result.isError ? actAsRefusalInForm(refusal) : undefined;
-  const rest: GatewayToolResult = kept ? { ...withoutRefusal, actAsRefused: kept } : withoutRefusal;
+  const keptOutcome = result.isError && CHANGE_OUTCOMES.includes(outcome as ChangeOutcome) ? (outcome as ChangeOutcome) : undefined;
+  const rest: GatewayToolResult = {
+    ...withoutRefusal,
+    ...(kept ? { actAsRefused: kept } : {}),
+    ...(keptOutcome ? { outcome: keptOutcome } : {}),
+  };
   if (!result.isError || failure === undefined || failure === null || typeof failure !== 'object') return rest;
   const status = failure.httpStatus;
   if (typeof status !== 'number' || !Number.isInteger(status) || status < 100 || status > 599) return rest;

@@ -12,9 +12,17 @@ import { asObject, compact, dateTime, idOf, listAll, num, P, readAnswer, round2,
 
 /* ------------------------------------------------------------------ reading one record */
 
+/**
+ * The period sent with a lookup of hour registrations by id. Without dates E-Komplet searches only the current calendar
+ * year (1 January to 31 December), so from 1 January a registration from December could not be found or corrected.
+ */
+export const HOUR_LOOKUP_WINDOW = { fromDate: '2000-01-01T00:00:00', toDate: '2099-12-31T23:59:59' } as const;
+
 /** One hour registration as E-Komplet gives it now, or a row refused before anything is sent. */
 export async function currentHour(client: UpstreamClient, hourId: number): Promise<Row> {
-  const rows = rowsOf(readAnswer(await client.search(`${P}/fitterhours/query`, undefined, { id: String(hourId), page: 1, pageSize: 1 })));
+  const rows = rowsOf(
+    readAnswer(await client.search(`${P}/fitterhours/query`, undefined, { id: String(hourId), page: 1, pageSize: 1, ...HOUR_LOOKUP_WINDOW })),
+  );
   const row = rows.find(entry => num(entry.id) === hourId);
   if (!row) throw new BatchRowNotSentError('Not sent: E-Komplet has no hour registration with that id on this site.');
   return row;

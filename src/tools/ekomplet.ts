@@ -10,7 +10,7 @@ import {
 import { assertAuditLogWritable, auditTarget, newRequestId, writeAuditEvent } from '../ekomplet/audit.js';
 import { readOnlyClient, type UpstreamClient } from '../ekomplet/client.js';
 import type { ActAs } from '../act-as.js';
-import { formatUnknownError, nestedFailureText, type SecretRedactor } from '../errors.js';
+import { EkompletHttpError, formatUnknownError, nestedFailureText, type SecretRedactor } from '../errors.js';
 import type { FunctionId } from '../functions.js';
 import { batchChangedNothing, batchItems, batchOutputShape, batchSummary, BatchRowNotSentError, type BatchOutcome } from '../batch.js';
 import {
@@ -24,12 +24,15 @@ import {
 } from '../ekomplet/policy.js';
 import {
   asObject,
+  camelKeys,
   compact,
   dateSchema,
   dateTime,
   dateTimeSchema,
-  filterSchema,
+  EkompletUnknownOutcomeError,
+  filterFor,
   guidSchema,
+  idOf,
   intId,
   fileAnswer,
   listAll,
@@ -38,19 +41,27 @@ import {
   money,
   myFitterId,
   num,
+  oneProject,
+  OPERATORS,
   P,
   pageShape,
   periodShape,
+  projectNumberSchema,
   quantity,
   EkompletRefusedError,
   readAnswer,
+  resolveProject,
   rowsOf,
   seg,
   sendRows,
   shortText,
   text,
   uniqueBy,
+  WithProject,
   writeAnswer,
+  type ChangeOutcome,
+  type ProjectRef,
+  type Row,
 } from '../ekomplet/api.js';
 import {
   deleteDraftInvoiceLines,
@@ -64,6 +75,7 @@ import {
 } from '../ekomplet/economy.js';
 import {
   currentHour,
+  HOUR_LOOKUP_WINDOW,
   currentInvoiceLine,
   currentOfferLine,
   currentProjectBudget,
@@ -189,7 +201,11 @@ const read = (path: string): UpstreamOperation => ({ access: 'read', method: 'GE
 const search = (path: string): UpstreamOperation => ({ access: 'read', method: 'POST', path });
 const write = (method: UpstreamOperation['method'], path: string): UpstreamOperation => ({ access: 'write', method, path });
 
-const filter = filterSchema.optional();
+/** The filter of each kind of list, with the operators its endpoint takes (OPERATORS). */
+const filter = filterFor(OPERATORS.all).optional();
+const filterBasic = filterFor(OPERATORS.basic).optional();
+const filterWithNull = filterFor(OPERATORS.withNull).optional();
+const filterLedger = filterFor(OPERATORS.ledger).optional();
 const CHANGE_NOTE = 'Requires write access on this instance.';
 
 /* ------------------------------------------------------------------ setup lists */
@@ -231,9 +247,14 @@ const contactSchema = z.strictObject({
   email: z.string().trim().max(254).optional(),
 });
 
+const projectIdOrNumber = {
+  projectId: id('project').optional().describe("The project's id in E-Komplet. Give it or projectNumber."),
+  projectNumber: projectNumberSchema.optional(),
+};
+
 const hourRow = z.strictObject({
   employeeId: id('employee').describe('The employee (fitter) the hours are for.'),
-  projectId: id('project'),
+  ...projectIdOrNumber,
   date: dateSchema.describe('The day of the work (YYYY-MM-DD).'),
   hours: z.number().finite().min(-24).max(24).describe('Hours, for example 7.5. A negative number corrects an earlier registration.'),
   employeeCategoryId: intId.optional().describe('The employee category (montørkategori), from ekomplet_list_setup employee_categories.'),
@@ -243,7 +264,12 @@ const hourRow = z.strictObject({
 });
 type HourRow = z.infer<typeof hourRow>;
 
-function hourBody(row: HourRow, fitterHourId?: number) {
+/**
+ * The body of an hour registration. The date is sent as E-Komplet's other dates are (YYYY-MM-DDT00:00:00); its
+ * documentation says the field "is serialised as dd-MM-yy", and fitterCategoryID and hourRate are not nullable there,
+ * but they are left out when not given. Neither can be tried without a sandbox (docs/e-komplet-api.md, open questions).
+ */
+function hourBody(row: Omit<HourRow, 'projectId' | 'projectNumber'> & { projectId: number }, fitterHourId?: number) {
   return compact({
     fitterHourID: fitterHourId,
     date: dateTime(row.date),
@@ -258,7 +284,7 @@ function hourBody(row: HourRow, fitterHourId?: number) {
 }
 
 const myHourRow = z.strictObject({
-  projectId: id('project'),
+  ...projectIdOrNumber,
   date: dateSchema.describe('The day of the work (YYYY-MM-DD).'),
   hours: z.number().finite().min(0.25).max(24).describe('Hours, for example 7.5. To correct a registration, use ekomplet_update_my_hours.'),
   employeeCategoryId: intId.optional().describe('The employee category (montørkategori), when the site uses several.'),
@@ -267,7 +293,7 @@ const myHourRow = z.strictObject({
 });
 
 const worksheetRow = z.strictObject({
-  projectId: id('project'),
+  ...projectIdOrNumber,
   employeeId: intId.optional().describe('The employee who does the work; 1 is E-Komplet\'s shared "common tasks".'),
   startDate: dateSchema.optional(),
   startTime: dateTimeSchema.optional().describe('Start time (YYYY-MM-DDTHH:MM).'),
@@ -479,9 +505,12 @@ const invoiceLineUpdateRow = z.strictObject({
 type InvoiceLineUpdateRow = z.infer<typeof invoiceLineUpdateRow>;
 
 /**
- * An invoice line for a write: the line as E-Komplet has it now, with the given fields on top. The line's own invoice
- * is used, and a row naming another invoice is refused. A discount on the line is kept only when it is given again:
- * E-Komplet's answer does not say which of its discount fields the write takes.
+ * An invoice line for a write: the line as E-Komplet has it now, with the given fields on top. PUT /invoiceLines writes
+ * the line as it is sent, so every field E-Komplet's read model gives is sent back: text, quantity, price, cost, unit,
+ * item number, account, date, the line's item state (itemStateId) and its three dimensions. The line's own invoice is
+ * used, and a row naming another invoice is refused. A discount on the line is kept only when it is given again:
+ * E-Komplet's answer does not say which of its discount fields the write takes. VAT type, EAN, ordering and the catalog
+ * ids are not in E-Komplet's read model, so they are sent only when given (the tool's description says so).
  */
 function mergedInvoiceLineBody(current: Record<string, unknown>, row: InvoiceLineUpdateRow) {
   const invoiceId = num(current.invoiceID) as number;
@@ -507,6 +536,10 @@ function mergedInvoiceLineBody(current: Record<string, unknown>, row: InvoiceLin
     financialAccountId: row.financialAccountId ?? num(current.financialAccountID) ?? undefined,
     ordering: row.ordering,
     orderDate: dateTime(row.orderDate) ?? text(current.date) ?? undefined,
+    itemStateId: num(current.itemStateID) ?? undefined,
+    dimensionDepartmentId: num(current.dimensionDepartmentID) ?? undefined,
+    dimensionCarrierId: num(current.dimensionCarrierID) ?? undefined,
+    dimensionPurposeId: num(current.dimensionPurposeID) ?? undefined,
   });
 }
 type InvoiceLineRow = z.infer<typeof invoiceLineRow>;
@@ -561,11 +594,100 @@ const DIMENSIONS = { department: 'dimensiondepartments', carrier: 'dimensioncarr
 
 const FILE_LIMIT_BYTES = 10 * 1024 * 1024;
 
+/**
+ * The kinds of file a project's documentation takes here: photos, PDFs, office documents, text and drawings, each with
+ * the MIME types that fit its extension. Anything else (a program, a script, a web page) is refused before it is sent.
+ */
+const UPLOAD_TYPES: Record<string, readonly string[]> = {
+  jpg: ['image/jpeg'],
+  jpeg: ['image/jpeg'],
+  png: ['image/png'],
+  gif: ['image/gif'],
+  webp: ['image/webp'],
+  heic: ['image/heic', 'image/heif'],
+  heif: ['image/heif', 'image/heic'],
+  tif: ['image/tiff'],
+  tiff: ['image/tiff'],
+  bmp: ['image/bmp'],
+  pdf: ['application/pdf'],
+  doc: ['application/msword'],
+  docx: ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+  xls: ['application/vnd.ms-excel'],
+  xlsx: ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+  txt: ['text/plain'],
+  csv: ['text/csv', 'text/plain'],
+  dwg: ['image/vnd.dwg', 'application/acad', 'application/octet-stream'],
+  dxf: ['image/vnd.dxf', 'application/dxf', 'application/octet-stream'],
+};
+
+/** A file name without a folder: no slash, backslash, colon, control character or other character Windows refuses. */
+const SAFE_FILE_NAME = /^(?!\.)(?!.*\.\.)[^\\/:*?"<>|\u0000-\u001f\u007f]{1,200}$/;
+
+/** The upload's file name and MIME type, or why they are refused. */
+function uploadProblem(fileName: string, mimeType: string): string | undefined {
+  if (!SAFE_FILE_NAME.test(fileName)) return 'The file name must be a plain name without a folder, for example foto.jpg.';
+  const extension = /\.([A-Za-z0-9]{1,8})$/.exec(fileName)?.[1]?.toLowerCase() ?? '';
+  const allowed = UPLOAD_TYPES[extension];
+  if (!allowed) return `Files of that kind are not uploaded here. Allowed: ${Object.keys(UPLOAD_TYPES).join(', ')}.`;
+  if (!allowed.includes(mimeType.toLowerCase())) return `The MIME type does not fit the file name; for .${extension} use ${allowed.join(' or ')}.`;
+  return undefined;
+}
+
+/** The answer of ekomplet_find_customers. */
+const customerMatchShape = {
+  query: z.string(),
+  customers: z.array(
+    z.strictObject({
+      customerId: z.string().nullable(),
+      customerNumber: z.string().nullable().describe('The debitor number.'),
+      name: z.string().nullable(),
+      cvr: z.string().nullable(),
+      phone: z.string().nullable(),
+      email: z.string().nullable(),
+      balance: z.number().nullable().describe('The balance E-Komplet gives (debtorBalance), in the site currency.'),
+      isBlocked: z.boolean().nullable().describe('Blocked (spærret) in E-Komplet.'),
+    }),
+  ),
+  more: z.boolean().describe('True when more customers matched than are listed; narrow the query.'),
+  truncated: z.boolean().describe('True when there were more customers than could be read; then some may be missing.'),
+};
+
+/** The answer of ekomplet_find_suppliers. Never bank details. */
+const supplierMatchShape = {
+  query: z.string(),
+  suppliers: z.array(
+    z.strictObject({
+      supplierId: z.string().nullable(),
+      supplierNumber: z.string().nullable(),
+      name: z.string().nullable(),
+      cvr: z.string().nullable(),
+      phone: z.string().nullable(),
+      email: z.string().nullable(),
+    }),
+  ),
+  more: z.boolean().describe('True when more suppliers matched than are listed; narrow the query.'),
+  truncated: z.boolean().describe('True when there were more suppliers than could be read; then some may be missing.'),
+};
+
+/**
+ * Whether a customer or supplier row matches the query: part of one of its name or number fields (case ignored), or,
+ * when the query has six digits or more, its CVR number or phone number (digits only, so "+45 12 34 56 78" matches).
+ */
+function matchesParty(row: Row, query: string, nameFields: readonly string[]): boolean {
+  const wanted = query.trim().toLowerCase();
+  if (nameFields.some(field => (text(row[field]) ?? '').toLowerCase().includes(wanted))) return true;
+  const digits = query.replace(/\D/g, '');
+  if (digits.length < 6) return false;
+  const cvr = (text(row.cvr) ?? '').replace(/\D/g, '');
+  const phone = (text(row.phone) ?? '').replace(/\D/g, '');
+  return (cvr !== '' && (cvr === digits || cvr.endsWith(digits))) || (phone.length >= 6 && (phone.endsWith(digits) || digits.endsWith(phone)));
+}
+
 export const EKOMPLET_TOOLS: ToolDefinition[] = [
   /* ================================================================ site */
   t('get_site_info', 'Get Site Info', {
     description:
-      "The company on this E-Komplet site: name, CVR, address and contact details. Also a quick check that the key and site name work. The logo is left out.",
+      "The company on this E-Komplet site: name, CVR, address and contact details. Also a quick check that the key and site name work. The logo and the company's bank details are left out.",
     inputShape: {},
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/sitemetadata`)],
@@ -573,11 +695,14 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     handler: async client => {
       const raw = await client.get(`${P}/sitemetadata`);
       // A refused key can come back as HTTP 200 with hasErrors; the check must not read that as a working key (#11).
-      if (asObject(raw).hasErrors === true) throw new EkompletRefusedError();
+      if (asObject(camelKeys(raw)).hasErrors === true) throw new EkompletRefusedError();
       const answer = asObject(readAnswer(raw));
       const data = asObject(answer.data);
-      const { logo: _logo, ...rest } = data;
-      return Object.keys(data).length ? rest : answer;
+      // No bank details (IBAN, SWIFT, FI type and code): no tool needs them, and none may choose who money goes to.
+      const { logo: _logo, iban: _iban, swift: _swift, fiType: _fiType, fiCode: _fiCode, ...rest } = data;
+      if (Object.keys(data).length) return rest;
+      const { iban: _i, swift: _s, fiType: _t, fiCode: _c, ...plain } = answer;
+      return plain;
     },
   }),
   t('list_setup', 'List Setup', {
@@ -717,12 +842,16 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     handler: async (client, input) => projectsOverBudget(client, input),
   }),
   t('get_project_documentation', 'Get Project Documentation', {
-    description: `The project's documentation as one file (base64), as E-Komplet gives it. At most ${FILE_LIMIT_BYTES / 1024 / 1024} MB.`,
-    inputShape: { projectId: id('project') },
+    description: `The project's documentation as one file (base64), as E-Komplet gives it, by project id or project number. At most ${FILE_LIMIT_BYTES / 1024 / 1024} MB.`,
+    inputShape: { ...projectIdOrNumber },
     annotations: READ_TOOL_ANNOTATIONS,
-    upstream: [read(`${P}/projects/{projectId}/documentation`)],
+    upstream: [read(`${P}/projects/ref/{projectNumber}`), read(`${P}/projects/{projectId}/documentation`)],
     functions: [],
-    handler: async (client, input) => fileAnswer(await client.getBinary(`${P}/projects/${seg(input.projectId, 'projectId')}/documentation`)),
+    handler: async (client, input) => {
+      const { projectId, project } = await resolveProject(client, input);
+      const file = fileAnswer(await client.getBinary(`${P}/projects/${seg(projectId, 'projectId')}/documentation`));
+      return project ? { project, ...file } : file;
+    },
   }),
   t('list_deleted', 'List Deleted Records', {
     description: 'Projects or hour registrations deleted in E-Komplet in a period: for keeping a report or another system in step.',
@@ -744,8 +873,8 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
   /* ================================================================ worksheets and calendar */
   t('list_worksheets', 'List Worksheets', {
     description:
-      'Worksheets (arbejdssedler: the jobs and service visits on projects), one page at a time, with status, employee, work address and contact. Filter on one field, for example {field: "FitterID", value: "12"}.',
-    inputShape: { ...periodShape, filter, ...pageShape },
+      'Worksheets (arbejdssedler: the jobs and service visits on projects), one page at a time, with status, employee, work address and contact. Filter on one field, for example {field: "Description", operator: "Contains", value: "tavle"}. For the person\'s own worksheets use ekomplet_list_my_worksheets.',
+    inputShape: { ...periodShape, filter: filterBasic, ...pageShape },
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/worksheets`)],
     functions: [],
@@ -772,16 +901,36 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
   }),
   t('list_my_worksheets', 'List My Worksheets', {
     description:
-      "The person's own worksheets: those where they are the employee, in a period (default this calendar year, not the financial year; for a financial year give its dates from ekomplet_list_setup financial_years). Found by the person's email on their employee in E-Komplet.",
+      "The person's own worksheets: those where they are the responsible employee, in a period (default this calendar year, not the financial year; for a financial year give its dates from ekomplet_list_setup financial_years), one page at a time. Found by the person's email on their employee in E-Komplet. Only worksheets E-Komplet names with the person as responsible employee are shown; reads up to 20,000 worksheets in the period.",
     inputShape: { fromDate: dateSchema.optional(), toDate: dateSchema.optional(), ...pageShape },
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/fitters`), read(`${P}/worksheets`)],
     functions: [],
     handler: async (client, input) => {
       const fitterId = await myFitterId(client);
-      return readAnswer(
-        await client.get(`${P}/worksheets`, listQuery({ ...input, filter: { field: 'FitterID', operator: 'Equals', value: String(fitterId) } })),
-      );
+      const year = new Date().toISOString().slice(0, 4);
+      const fromDate = input.fromDate ?? `${year}-01-01`;
+      const toDate = input.toDate ?? `${year}-12-31`;
+      // E-Komplet does not document a search field for the employee, and a field it does not know is ignored, which
+      // would give everyone's worksheets. So the list is read for the period and only the person's own are kept: a row
+      // without a responsible employee, or with another one, is never shown (fail closed).
+      const { rows, truncated } = await listAll(client, `${P}/worksheets`, {
+        fromDate: `${fromDate}T00:00:00`,
+        toDate: `${toDate}T23:59:59`,
+      });
+      const mine = rows.filter(row => idOf(row.responsibleFitterID) === String(fitterId));
+      const page = input.page ?? 1;
+      const size = input.pageSize ?? 100;
+      const start = (page - 1) * size;
+      return {
+        fromDate,
+        toDate,
+        total: mine.length,
+        currentPage: page,
+        nextPage: start + size < mine.length ? page + 1 : null,
+        data: mine.slice(start, start + size),
+        truncated,
+      };
     },
   }),
   t('list_calendar_events', 'List Calendar Events', {
@@ -817,7 +966,8 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       ),
   }),
   t('get_hours', 'Get Hours', {
-    description: 'Hour registrations by id (up to 200), or by free text in a period.',
+    description:
+      'Hour registrations by id (up to 200), or by free text in a period (default this calendar year). By id, every year is searched unless a period is given.',
     inputShape: {
       hourIds: z.array(intId).min(1).max(200).optional(),
       search: shortText(200).optional(),
@@ -831,6 +981,8 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       readAnswer(
         await client.search(`${P}/fitterhours/query`, undefined, {
           ...listQuery({ ...input, filter: undefined }, 'pageSize'),
+          // Without dates E-Komplet searches only this calendar year: an id from last year would not be found.
+          ...(input.hourIds && !input.fromDate && !input.toDate && !input.updatedAfter ? HOUR_LOOKUP_WINDOW : {}),
           id: input.hourIds?.join(','),
         }),
       ),
@@ -934,6 +1086,72 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
             }),
           ),
   }),
+  t('find_customers', 'Find Customers', {
+    description:
+      'Find customers (debitorer) by part of their name or search name, their CVR number or their phone number, in a fixed form: id, customer number, name, CVR, phone, email, balance and whether they are blocked. For "create a project for Demobyg" or "what does Demobyg owe?". Reads up to 20,000 customers.',
+    inputShape: {
+      query: shortText(200).describe('Part of the name, a CVR number or a phone number.'),
+      limit: z.number().int().min(1).max(100).optional().describe('At most this many customers (default 20).'),
+    },
+    outputShape: customerMatchShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/debtors`)],
+    functions: [],
+    handler: async (client, input) => {
+      // E-Komplet's debtor list has no search: it is read page by page and matched here.
+      const { rows, truncated } = await listAll(client, `${P}/debtors`);
+      const matches = rows.filter(row => matchesParty(row, input.query, ['debtorName', 'name', 'searchName']));
+      const limit = input.limit ?? 20;
+      return {
+        query: input.query,
+        customers: matches.slice(0, limit).map(row => ({
+          customerId: idOf(row.id ?? row.debtorID),
+          customerNumber: text(row.debtorReference ?? row.reference),
+          name: text(row.debtorName ?? row.name),
+          cvr: text(row.cvr),
+          phone: text(row.phone),
+          email: text(row.email),
+          balance: num(row.debtorBalance),
+          isBlocked: typeof row.debtorIsLocked === 'boolean' ? row.debtorIsLocked : null,
+        })),
+        more: matches.length > limit,
+        truncated,
+      };
+    },
+  }),
+  t('find_suppliers', 'Find Suppliers', {
+    description:
+      "Find suppliers (kreditorer, also wholesalers and subcontractors) by part of their name, their number, CVR or phone, in a fixed form: id, number, name, CVR, phone and email. The supplier's bank details are never part of the answer.",
+    inputShape: {
+      query: shortText(200).describe('Part of the name or number, a CVR number or a phone number.'),
+      limit: z.number().int().min(1).max(100).optional().describe('At most this many suppliers (default 20).'),
+    },
+    outputShape: supplierMatchShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    upstream: [read(`${P}/creditors`)],
+    functions: [],
+    handler: async (client, input) => {
+      // E-Komplet's free-text search covers name and reference; CVR and phone are matched here on the rows it gives.
+      const digits = input.query.replace(/[\s+-]/g, '');
+      const byText = await listAll(client, `${P}/creditors`, { search: input.query });
+      const { rows, truncated } = /^\d{6,}$/.test(digits) && byText.rows.length === 0 ? await listAll(client, `${P}/creditors`) : byText;
+      const matches = rows.filter(row => matchesParty(row, input.query, ['name', 'creditorName', 'shortName', 'wholesalerNumber', 'reference', 'creditorReference']));
+      const limit = input.limit ?? 20;
+      return {
+        query: input.query,
+        suppliers: matches.slice(0, limit).map(row => ({
+          supplierId: idOf(row.id ?? row.creditorID ?? row.wholesalerID),
+          supplierNumber: text(row.wholesalerNumber ?? row.reference ?? row.creditorReference),
+          name: text(row.name ?? row.creditorName),
+          cvr: text(row.cvr),
+          phone: text(row.phone),
+          email: text(row.email),
+        })),
+        more: matches.length > limit,
+        truncated,
+      };
+    },
+  }),
   t('list_contacts', 'List Contacts', {
     description: 'Contact people: of a customer, a project or a worksheet, one by id, or all.',
     inputShape: {
@@ -983,7 +1201,8 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/invoices`)],
     functions: [],
-    handler: async (client, input) => readAnswer(await client.get(`${P}/invoices`, listQuery(input))),
+    // Sales invoices take IsNull and IsNotNull without a value.
+    handler: async (client, input) => readAnswer(await client.get(`${P}/invoices`, listQuery(input, 'pagesize', { nullValue: false }))),
   }),
   t('find_overdue_invoices', 'Find Overdue Invoices', {
     description:
@@ -1040,7 +1259,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
   t('list_offers', 'List Offers', {
     description:
       'Offers (tilbud), one page at a time, optionally with E-Komplet\'s totals. Filter on one field, for example {field: "FollowUpDate", operator: "LessThan", value: "2026-12-01"} or {field: "CustomerName", operator: "Contains", value: "Jensen"}.',
-    inputShape: { ...periodShape, filter, includeTotals: z.boolean().optional(), ...pageShape },
+    inputShape: { ...periodShape, filter: filterBasic, includeTotals: z.boolean().optional(), ...pageShape },
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/offers`)],
     functions: [],
@@ -1093,7 +1312,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
   }),
   t('list_offer_lines', 'List Offer Lines', {
     description: 'Offer lines: of one offer, in a period, filtered on one field, or one line by id.',
-    inputShape: { offerId: intId.optional(), lineId: intId.optional(), ...periodShape, filter, includeTotals: z.boolean().optional(), ...pageShape },
+    inputShape: { offerId: intId.optional(), lineId: intId.optional(), ...periodShape, filter: filterBasic, includeTotals: z.boolean().optional(), ...pageShape },
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/offers/lines`), read(`${P}/offers/lines/{lineId}`)],
     functions: [],
@@ -1106,7 +1325,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
   }),
   t('list_offer_states', 'List Offer States', {
     description: 'The status history of offers (sent, accepted, rejected and the like): of one offer, in a period, or filtered on one field.',
-    inputShape: { offerId: intId.optional(), ...periodShape, filter, ...pageShape },
+    inputShape: { offerId: intId.optional(), ...periodShape, filter: filterBasic, ...pageShape },
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/offers/states`)],
     functions: [],
@@ -1114,7 +1333,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
   }),
   t('list_offer_texts', 'List Offer Texts', {
     description: 'The title, description and note of offers: of one offer, in a period, or filtered on one field.',
-    inputShape: { offerId: intId.optional(), ...periodShape, filter, ...pageShape },
+    inputShape: { offerId: intId.optional(), ...periodShape, filter: filterBasic, ...pageShape },
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/offers/texts`)],
     functions: [],
@@ -1124,19 +1343,22 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
   /* ================================================================ purchase invoices */
   t('list_purchase_invoices', 'List Purchase Invoices', {
     description:
-      'Purchase invoices (købsfakturaer from wholesalers and subcontractors), one page at a time; or one by id. Filter on one field, for example {field: "ProjectID", operator: "IsNull"} for those without a project.',
-    inputShape: { purchaseInvoiceId: intId.optional(), ...periodShape, filter, ...pageShape },
+      'Purchase invoices (købsfakturaer from wholesalers and subcontractors), one page at a time; or one by id. Filter on one field, for example {field: "Creditor", operator: "Contains", value: "El"} or {field: "Remaining", operator: "GreaterThan", value: "0"}. The supplier\'s bank details are left out.',
+    inputShape: { purchaseInvoiceId: intId.optional(), ...periodShape, filter: filterBasic, ...pageShape },
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/purchaseorders`), read(`${P}/purchaseorders/{purchaseInvoiceId}`)],
     functions: [],
     handler: async (client, input) =>
-      input.purchaseInvoiceId !== undefined
-        ? readAnswer(await client.get(`${P}/purchaseorders/${seg(input.purchaseInvoiceId, 'purchaseInvoiceId')}`))
-        : readAnswer(await client.get(`${P}/purchaseorders`, listQuery(input))),
+      withoutBankFields(
+        input.purchaseInvoiceId !== undefined
+          ? readAnswer(await client.get(`${P}/purchaseorders/${seg(input.purchaseInvoiceId, 'purchaseInvoiceId')}`))
+          : readAnswer(await client.get(`${P}/purchaseorders`, listQuery(input))),
+      ),
   }),
   t('list_purchase_invoice_lines', 'List Purchase Invoice Lines', {
-    description: 'Purchase invoice lines (the items bought, with prices and projects), one page at a time, filtered on one field.',
-    inputShape: { ...periodShape, filter, ...pageShape },
+    description:
+      'Purchase invoice lines (the items bought, with prices and projects), one page at a time, filtered on one field, for example {field: "ProjectID", operator: "IsNull"} for lines without a project.',
+    inputShape: { ...periodShape, filter: filterWithNull, ...pageShape },
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/purchaseinvoicelines`)],
     functions: [],
@@ -1190,7 +1412,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       'Ledger entries (finansposteringer) in a period, one page at a time. Optionally added up to the collective account (samlekonto), and optionally with the year-end entries. Filter on one field, for example {field: "AccountNumber", value: "1010"}.',
     inputShape: {
       ...periodShape,
-      filter,
+      filter: filterLedger,
       byCollectiveAccount: z.boolean().optional(),
       includeYearEnd: z.boolean().optional(),
       ...pageShape,
@@ -1209,8 +1431,9 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     },
   }),
   t('list_budgets', 'List Budgets', {
-    description: 'The financial budgets (per account and period, with department, carrier and purpose), one page at a time; or one by id.',
-    inputShape: { budgetId: intId.optional(), ...periodShape, filter, ...pageShape },
+    description:
+      'The financial budgets (per account and period, with department, carrier and purpose), one page at a time; or one by id. fromDate and toDate filter on the start date of the budget only. E-Komplet cannot filter budgets on a field.',
+    inputShape: { budgetId: intId.optional(), ...periodShape, ...pageShape },
     annotations: READ_TOOL_ANNOTATIONS,
     upstream: [read(`${P}/budgets`), read(`${P}/budgets/{budgetId}`)],
     functions: [],
@@ -1280,22 +1503,32 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
 
   /* ================================================================ quality */
   t('list_project_quality_forms', 'List Project Quality Forms', {
-    description: "A project's quality forms (KS-skemaer) with their answers, by project id or project number; or only their metadata, one page at a time.",
+    description: "A project's quality forms (KS-skemaer) with their answers, by project id or project number; or only their metadata, one page at a time (by id or number).",
     inputShape: {
       projectId: intId.optional(),
       projectNumber: z.number().int().positive().max(2_147_483_647).optional(),
-      metadataOnly: z.boolean().optional().describe('Only which forms there are (needs projectId).'),
+      metadataOnly: z.boolean().optional().describe('Only which forms there are.'),
       ...pageShape,
     },
     annotations: READ_TOOL_ANNOTATIONS,
-    upstream: [read(`${P}/QA/project/{projectId}`), read(`${P}/QA/project/ref/{projectNumber}`), read(`${P}/QA/metadata/{projectId}`)],
+    upstream: [
+      read(`${P}/QA/project/{projectId}`),
+      read(`${P}/QA/project/ref/{projectNumber}`),
+      read(`${P}/projects/ref/{projectNumber}`),
+      read(`${P}/QA/metadata/{projectId}`),
+    ],
     functions: [],
     handler: async (client, input) => {
       if (input.metadataOnly) {
-        if (input.projectId === undefined) throw new Error('metadataOnly needs projectId.');
-        return readAnswer(
-          await client.get(`${P}/QA/metadata/${seg(input.projectId, 'projectId')}`, { page: input.page ?? 1, pageSize: input.pageSize ?? 100 }),
+        if ((input.projectId === undefined) === (input.projectNumber === undefined)) throw new Error('metadataOnly needs projectId or projectNumber.');
+        const { projectId, project } = await resolveProject(client, {
+          projectId: input.projectId,
+          projectNumber: input.projectNumber === undefined ? undefined : String(input.projectNumber),
+        });
+        const metadata = readAnswer(
+          await client.get(`${P}/QA/metadata/${seg(projectId, 'projectId')}`, { page: input.page ?? 1, pageSize: input.pageSize ?? 100 }),
         );
+        return project ? { project, metadata } : metadata;
       }
       if (input.projectId !== undefined) return readAnswer(await client.get(`${P}/QA/project/${seg(input.projectId, 'projectId')}`));
       if (input.projectNumber !== undefined) {
@@ -1459,48 +1692,56 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       ),
   }),
   t('add_project_items', 'Add Project Items', {
-    description: `Add item lines (materials) to a project, optionally tied to a purchase invoice. ${CHANGE_NOTE}`,
+    description: `Add item lines (materials) to a project, by project id or project number, optionally tied to a purchase invoice. ${CHANGE_NOTE}`,
     inputShape: {
-      projectId: id('project'),
+      ...projectIdOrNumber,
       purchaseInvoiceId: intId.optional(),
       items: z.array(projectItemRow).min(1).max(200),
     },
     annotations: CREATE_TOOL_ANNOTATIONS,
-    upstream: [write('POST', `${P}/projects/{projectId}/items`)],
+    upstream: [read(`${P}/projects/ref/{projectNumber}`), write('POST', `${P}/projects/{projectId}/items`)],
     // Adding materials to a project is none of the business functions (src/functions.ts).
     functions: [],
-    handler: async (client, input) =>
-      writeAnswer(
-        await client.post(`${P}/projects/${seg(input.projectId, 'projectId')}/items`, {
-          projectID: input.projectId,
+    handler: async (client, input) => {
+      const { projectId, project } = await resolveProject(client, input);
+      const answer = writeAnswer(
+        await client.post(`${P}/projects/${seg(projectId, 'projectId')}/items`, {
+          projectID: projectId,
           purchaseOrderID: input.purchaseInvoiceId,
           items: input.items.map(item =>
             compact({ description: item.description, itemNumber: item.itemNumber, amount: item.quantity, price: item.price, unitID: item.unitId }),
           ),
         }),
-      ),
+      );
+      return project ? { project, answer } : answer;
+    },
   }),
   t('upload_project_document', 'Upload Project Document', {
-    description: `Attach a file (photo, PDF) to a project's documentation, as base64, at most ${FILE_LIMIT_BYTES / 1024 / 1024} MB. ${CHANGE_NOTE}`,
+    description: `Attach a file to a project's documentation, by project id or project number, as base64, at most ${FILE_LIMIT_BYTES / 1024 / 1024} MB: a photo (jpg, png, heic and the like), a PDF, an office document, a text file or a drawing (dwg, dxf). ${CHANGE_NOTE}`,
     inputShape: {
-      projectId: id('project'),
-      fileName: z.string().trim().min(1).max(200).regex(/\.[A-Za-z0-9]{1,8}$/).describe('With its extension, for example photo.jpg.'),
+      ...projectIdOrNumber,
+      fileName: z.string().trim().min(1).max(200).regex(/\.[A-Za-z0-9]{1,8}$/).describe('A plain file name with its extension, for example photo.jpg; no folder.'),
       mimeType: z.string().regex(/^[a-z]+\/[A-Za-z0-9.+-]{1,100}$/).describe('For example image/jpeg or application/pdf.'),
       fileBase64: z.string().min(4).max(Math.ceil((FILE_LIMIT_BYTES * 4) / 3) + 4).regex(/^[A-Za-z0-9+/]+={0,2}$/),
       description: longText(1000).optional(),
     },
     annotations: CREATE_TOOL_ANNOTATIONS,
-    upstream: [write('POST', `${P}/projects/upload`)],
+    upstream: [read(`${P}/projects/ref/{projectNumber}`), write('POST', `${P}/projects/upload`)],
     // Attaching a document is none of the business functions (src/functions.ts).
     functions: [],
-    handler: async (client, input) =>
-      writeAnswer(
+    handler: async (client, input) => {
+      const problem = uploadProblem(input.fileName, input.mimeType);
+      if (problem) throw new BatchRowNotSentError(`Not sent: ${problem}`);
+      const { projectId, project } = await resolveProject(client, input);
+      const answer = writeAnswer(
         await client.post(
           `${P}/projects/upload`,
           [{ fileData: input.fileBase64, fileName: input.fileName, description: input.description, mimeType: input.mimeType }],
-          { projectId: input.projectId },
+          { projectId },
         ),
-      ),
+      );
+      return project ? { project, answer } : answer;
+    },
   }),
   t('add_project_budget', 'Add Project Budget', {
     description: `Add budget to a project: cost (materials and two of hour rate, total hours and piece work; E-Komplet works out the third), sales (materials, salary, miscellaneous), and miscellaneous or supplier budget lines. ${CHANGE_NOTE}`,
@@ -1606,32 +1847,45 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
 
   /* ================================================================ changes: worksheets */
   t('create_worksheets', 'Create Worksheets', {
-    description: `Create up to 100 worksheets (jobs) on projects, optionally each with a calendar event. Every row is checked before anything is sent; the answer has one outcome per row. ${CHANGE_NOTE}`,
+    description: `Create up to 100 worksheets (jobs) on projects, by project id or project number, optionally each with a calendar event. Every row is checked before anything is sent; the answer has one outcome per row. A row E-Komplet reports as created with an error is unknown: the worksheet exists, so do not send it again. ${CHANGE_NOTE}`,
     inputShape: { items: batchItems(worksheetRow, 100) },
     outputShape: batchOutputShape(),
     annotations: CREATE_TOOL_ANNOTATIONS,
-    upstream: [write('POST', `${P}/worksheets`)],
-    batch: { maxItems: 100, itemLogFields: ['projectId', 'employeeId', 'startDate'] },
+    upstream: [read(`${P}/projects/ref/{projectNumber}`), write('POST', `${P}/worksheets`)],
+    batch: { maxItems: 100, itemLogFields: ['projectId', 'projectNumber', 'employeeId', 'startDate'] },
     // Planning work is none of the business functions (src/functions.ts).
     functions: [],
-    handler: async (client, input) =>
-      sendRows(input.items, (row: WorksheetRow) =>
-        client.post(`${P}/worksheets`, [worksheetBody(row)], { createCalenderEvent: row.calendarEvent ? true : undefined }),
-      ),
+    handler: async (client, input) => {
+      const seen = new Map<string, Promise<ProjectRef>>();
+      return sendRows(
+        input.items,
+        async (row: WorksheetRow) => {
+          const { projectId, project } = await resolveProject(client, row, seen);
+          const answer = await client.post(`${P}/worksheets`, [worksheetBody(row, projectId)], {
+            createCalenderEvent: row.calendarEvent ? true : undefined,
+          });
+          return project ? new WithProject(project, answer) : answer;
+        },
+        oneProject,
+      );
+    },
   }),
   t('update_worksheets', 'Update Worksheets', {
-    description: `Change up to 100 worksheets: employee, date, status (not started, in progress, partially completed), description, address, contact or cost code. Only the fields given change. ${CHANGE_NOTE}`,
+    description: `Change up to 100 worksheets: employee, date, status (not started, in progress, partially completed), description, address, contact or cost code. Each worksheet is read just before, and only the fields given change: its start date and status are sent as they are unless new ones are given. A worksheet that is completed, closed or exported is not changed here. ${CHANGE_NOTE}`,
     inputShape: { items: batchItems(worksheetUpdateRow, 100) },
     outputShape: batchOutputShape(),
     annotations: WRITE_TOOL_ANNOTATIONS,
-    upstream: [write('PATCH', `${P}/worksheets`)],
+    upstream: [read(`${P}/worksheets/{worksheetId}`), write('PATCH', `${P}/worksheets`)],
     batch: { maxItems: 100, itemLogFields: ['worksheetId', 'employeeId', 'startDate', 'status'] },
     // Planning work is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) =>
       sendRows(
         input.items,
-        (row: WorksheetUpdateRow) => client.patch(`${P}/worksheets`, [worksheetUpdateBody(row)]),
+        async (row: WorksheetUpdateRow) => {
+          const current = await currentWorksheet(client, row.worksheetId);
+          return client.patch(`${P}/worksheets`, [worksheetUpdateBody(row, current)]);
+        },
         uniqueBy(input.items, row => row.worksheetId, 'worksheet'),
       ),
   }),
@@ -1663,48 +1917,72 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
 
   /* ================================================================ changes: hours */
   t('register_hours', 'Register Hours', {
-    description: `Register up to 200 hour registrations for employees on projects, for example a week of hours. Every row is checked before anything is sent; the answer has one outcome per row: repeat only rows that failed. ${CHANGE_NOTE}`,
+    description: `Register up to 200 hour registrations for employees on projects, by project id or project number, for example a week of hours. Every row is checked before anything is sent; the answer has one outcome per row: repeat only rows that failed. ${CHANGE_NOTE}`,
     inputShape: { items: batchItems(hourRow, 200) },
     outputShape: batchOutputShape(),
     annotations: CREATE_TOOL_ANNOTATIONS,
-    upstream: [write('POST', `${P}/fitterhours`)],
-    batch: { maxItems: 200, itemLogFields: ['employeeId', 'projectId', 'date', 'hours'] },
+    upstream: [read(`${P}/projects/ref/{projectNumber}`), write('POST', `${P}/fitterhours`)],
+    batch: { maxItems: 200, itemLogFields: ['employeeId', 'projectId', 'projectNumber', 'date', 'hours'] },
     // Registering hours is none of the business functions (src/functions.ts); payroll is run in E-Komplet.
     functions: [],
-    handler: async (client, input) => sendRows(input.items, (row: HourRow) => client.post(`${P}/fitterhours`, [hourBody(row)])),
+    handler: async (client, input) => {
+      const seen = new Map<string, Promise<ProjectRef>>();
+      return sendRows(
+        input.items,
+        async (row: HourRow) => {
+          const { projectId, project } = await resolveProject(client, row, seen);
+          const answer = await client.post(`${P}/fitterhours`, [hourBody({ ...row, projectId })]);
+          return project ? new WithProject(project, answer) : answer;
+        },
+        oneProject,
+      );
+    },
   }),
   t('update_hours', 'Update Hours', {
     description: `Correct up to 200 existing hour registrations by id. Each is read just before, and only the fields given change; the rest stay as they are. ${CHANGE_NOTE}`,
     inputShape: { items: batchItems(z.strictObject({ hourId: id('hour registration'), ...hourRow.partial().shape }), 200) },
     outputShape: batchOutputShape(),
     annotations: WRITE_TOOL_ANNOTATIONS,
-    upstream: [search(`${P}/fitterhours/query`), write('POST', `${P}/fitterhours`)],
-    batch: { maxItems: 200, itemLogFields: ['hourId', 'employeeId', 'projectId', 'date', 'hours'] },
+    upstream: [search(`${P}/fitterhours/query`), read(`${P}/projects/ref/{projectNumber}`), write('POST', `${P}/fitterhours`)],
+    batch: { maxItems: 200, itemLogFields: ['hourId', 'employeeId', 'projectId', 'projectNumber', 'date', 'hours'] },
     // Correcting hours is none of the business functions (src/functions.ts).
     functions: [],
-    handler: async (client, input) =>
-      sendRows(
+    handler: async (client, input) => {
+      const seen = new Map<string, Promise<ProjectRef>>();
+      return sendRows(
         input.items,
         async row => {
-          const { hourId, ...change } = row;
+          const { hourId, projectNumber, ...change } = row;
           const current = await currentHour(client, hourId);
-          return client.post(`${P}/fitterhours`, [mergedHourBody(current, change, hourId)]);
+          const moved = change.projectId !== undefined || projectNumber !== undefined ? await resolveProject(client, { projectId: change.projectId, projectNumber }, seen) : undefined;
+          const answer = await client.post(`${P}/fitterhours`, [mergedHourBody(current, { ...change, projectId: moved?.projectId }, hourId)]);
+          return moved?.project ? new WithProject(moved.project, answer) : answer;
         },
         uniqueBy(input.items, row => row.hourId, 'hour registration'),
-      ),
+      );
+    },
   }),
   t('register_my_hours', 'Register My Hours', {
-    description: `Register the person's own hours on projects (up to 50 rows), as their own employee in E-Komplet, found by their email. ${CHANGE_NOTE}`,
+    description: `Register the person's own hours on projects (up to 50 rows), by project id or the project number people use, as their own employee in E-Komplet, found by their email. With a project number, the answer names the project's number and name. ${CHANGE_NOTE}`,
     inputShape: { items: batchItems(myHourRow, 50) },
     outputShape: batchOutputShape(),
     annotations: CREATE_TOOL_ANNOTATIONS,
-    upstream: [read(`${P}/fitters`), write('POST', `${P}/fitterhours`)],
-    batch: { maxItems: 50, itemLogFields: ['projectId', 'date', 'hours'] },
+    upstream: [read(`${P}/fitters`), read(`${P}/projects/ref/{projectNumber}`), write('POST', `${P}/fitterhours`)],
+    batch: { maxItems: 50, itemLogFields: ['projectId', 'projectNumber', 'date', 'hours'] },
     // Registering one's own hours is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) => {
       const employeeId = await myFitterId(client);
-      return sendRows(input.items, row => client.post(`${P}/fitterhours`, [hourBody({ ...row, employeeId })]));
+      const seen = new Map<string, Promise<ProjectRef>>();
+      return sendRows(
+        input.items,
+        async row => {
+          const { projectId, project } = await resolveProject(client, row, seen);
+          const answer = await client.post(`${P}/fitterhours`, [hourBody({ ...row, employeeId, projectId })]);
+          return project ? new WithProject(project, answer) : answer;
+        },
+        oneProject,
+      );
     },
   }),
   t('update_my_hours', 'Update My Hours', {
@@ -1714,6 +1992,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
         z.strictObject({
           hourId: id('hour registration'),
           projectId: id('project').optional(),
+          projectNumber: projectNumberSchema.optional(),
           date: dateSchema.optional(),
           hours: z.number().finite().min(0).max(24).optional().describe('The new number of hours; 0 empties the registration.'),
           note: longText(1000).optional(),
@@ -1724,20 +2003,23 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     },
     outputShape: batchOutputShape(),
     annotations: WRITE_TOOL_ANNOTATIONS,
-    upstream: [read(`${P}/fitters`), search(`${P}/fitterhours/query`), write('POST', `${P}/fitterhours`)],
-    batch: { maxItems: 50, itemLogFields: ['hourId', 'projectId', 'date', 'hours'] },
+    upstream: [read(`${P}/fitters`), search(`${P}/fitterhours/query`), read(`${P}/projects/ref/{projectNumber}`), write('POST', `${P}/fitterhours`)],
+    batch: { maxItems: 50, itemLogFields: ['hourId', 'projectId', 'projectNumber', 'date', 'hours'] },
     // Correcting one's own hours is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) => {
       const employeeId = await myFitterId(client);
+      const seen = new Map<string, Promise<ProjectRef>>();
       return sendRows(
         input.items,
         async row => {
-          const { hourId, ...change } = row;
+          const { hourId, projectNumber, ...change } = row;
           const current = await currentHour(client, hourId);
           if (num(current.fitterID) !== employeeId) throw new BatchRowNotSentError('Not sent: that hour registration is not your own.');
           if (text(current.approvedDate) !== null) throw new BatchRowNotSentError('Not sent: the registration is approved; ask the office to correct it.');
-          return client.post(`${P}/fitterhours`, [mergedHourBody(current, { ...change, employeeId }, hourId)]);
+          const moved = change.projectId !== undefined || projectNumber !== undefined ? await resolveProject(client, { projectId: change.projectId, projectNumber }, seen) : undefined;
+          const answer = await client.post(`${P}/fitterhours`, [mergedHourBody(current, { ...change, projectId: moved?.projectId, employeeId }, hourId)]);
+          return moved?.project ? new WithProject(moved.project, answer) : answer;
         },
         uniqueBy(input.items, row => row.hourId, 'hour registration'),
       );
@@ -1769,12 +2051,12 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     handler: async (client, input) => writeAnswer(await client.post(`${P}/fitters/create`, employeeBody(input))),
   }),
   t('update_employee', 'Update Employee', {
-    description: `Change an employee's number, name, dates, contact details, position or planning marks. E-Komplet needs employee number, name and start date on every change, so read the employee first. Pay details and user rights are not changed here. ${CHANGE_NOTE}`,
+    description: `Change an employee's number, name, dates, contact details, position or planning marks. The employee is read just before, and only the fields given change; the rest, pay details, user link and working hours included, are sent back as they are. Pay details and user rights are not changed here. ${CHANGE_NOTE}`,
     inputShape: {
       employeeId: id('employee'),
-      employeeNumber: shortText(50),
-      name: shortText(200),
-      startDate: dateSchema,
+      employeeNumber: shortText(50).optional(),
+      name: shortText(200).optional(),
+      startDate: dateSchema.optional(),
       endDate: dateSchema.optional(),
       email: z.string().trim().max(254).optional(),
       phone: shortText(50).optional(),
@@ -1797,6 +2079,13 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
         row => row.id === input.employeeId,
       );
       if (!current) throw new Error('No employee with that id on this E-Komplet site; nothing was changed.');
+      const employeeNumber = input.employeeNumber ?? text(current.employeeNumber);
+      const name = input.name ?? text(current.name);
+      const startDate = input.startDate ?? text(current.startDate)?.slice(0, 10);
+      if (!employeeNumber || !name || !startDate) {
+        throw new BatchRowNotSentError('Not sent: E-Komplet gave no employee number, name or start date for the employee; give them in the call.');
+      }
+      // Working hours (defaultWorkHours) are left out: E-Komplet keeps them when the field is not sent.
       const kept = compact({
         salaryID: current.salaryID,
         salaryPeriodTypeID: current.salaryPeriodTypeID,
@@ -1806,7 +2095,6 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
         locationIDs: Array.isArray(current.locations)
           ? current.locations.map(location => asObject(location).id).filter(value => typeof value === 'string')
           : undefined,
-        defaultWorkHours: current.defaultWorkHours ?? undefined,
         isSubscribedToHourRegistrationEmails: current.isSubscribedToHourRegistrationEmails,
         isHistoryIncludedInHourRegistrationEmails: current.isHistoryIncludedInHourRegistrationEmails,
         isPlannable: current.isPlannable,
@@ -1820,7 +2108,9 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
         costCodeID: asObject(current.costCode).id,
         sumCostCodeID: asObject(current.sumCostCode).id,
       });
-      return writeAnswer(await client.post(`${P}/fitters/update`, { ...kept, ...employeeBody(input), id: input.employeeId }));
+      return writeAnswer(
+        await client.post(`${P}/fitters/update`, { ...kept, ...employeeBody({ ...input, employeeNumber, name, startDate }), id: input.employeeId }),
+      );
     },
   }),
 
@@ -1923,7 +2213,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       ),
   }),
   t('save_contact', 'Save Contact', {
-    description: `Create a contact person on a customer or a supplier, or change one by id. ${CHANGE_NOTE}`,
+    description: `Create a contact person on a customer or a supplier, or change one by id. A change reads the contact just before and keeps the name, phone and email it does not give; E-Komplet does not give a contact's role, EAN or address in its answer, so give those again when they should stay. ${CHANGE_NOTE}`,
     inputShape: {
       contactId: intId.optional().describe('Change this contact; leave out to create one.'),
       customerId: intId.optional().describe('Create on this customer.'),
@@ -1936,13 +2226,19 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       addressId: intId.optional(),
     },
     annotations: WRITE_TOOL_ANNOTATIONS,
-    upstream: [write('POST', `${P}/associatedpeople`)],
+    upstream: [read(`${P}/associatedpeople/{contactId}`), write('POST', `${P}/associatedpeople`)],
     // A contact person is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) => {
       if (input.contactId === undefined && (input.customerId === undefined) === (input.supplierId === undefined)) {
         throw new Error('To create a contact, give either customerId or supplierId.');
       }
+      // A change: the contact as E-Komplet has it now, so a field the call does not give is not cleared.
+      const current =
+        input.contactId === undefined
+          ? undefined
+          : rowsOf(readAnswer(await client.get(`${P}/associatedpeople/${seg(input.contactId, 'contactId')}`))).find(row => num(row.id) === input.contactId);
+      if (input.contactId !== undefined && !current) throw new BatchRowNotSentError('Not sent: E-Komplet has no contact person with that id on this site.');
       return writeAnswer(
         await client.post(
           `${P}/associatedpeople`,
@@ -1950,9 +2246,9 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
             id: input.contactId,
             customerID: input.customerId,
             wholesalerID: input.supplierId,
-            name: input.name,
-            phone: input.phone,
-            email: input.email,
+            name: input.name ?? (current ? text(current.name) ?? undefined : undefined),
+            phone: input.phone ?? (current ? text(current.phone) ?? undefined : undefined),
+            email: input.email ?? (current ? text(current.email) ?? undefined : undefined),
             description: input.description,
             ean: input.ean,
             associatedAddressID: input.addressId,
@@ -1964,12 +2260,24 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
 
   /* ================================================================ changes: sales invoices */
   t('create_project_invoice', 'Create Project Invoice', {
-    description: `Create a draft sales invoice (fakturagrundlag) for a project by its project number, from what is ready to invoice. The invoice is made by the key's user. It is not sent or booked here. If the answer has a warning, the invoice exists: do not create it again. ${CHANGE_NOTE}`,
+    description: `Create a draft sales invoice (fakturagrundlag) for a project by its project number, from what is ready to invoice. The invoice is made by the key's user. It is not sent or booked here. If the answer has a warning, the invoice exists: do not create it again. When E-Komplet reports an error, the project's draft invoices are read and given in the answer, because E-Komplet may have made the invoice all the same. ${CHANGE_NOTE}`,
     inputShape: { projectNumber: shortText(50).describe('The project number; it must match exactly one project.') },
     annotations: CREATE_TOOL_ANNOTATIONS,
-    upstream: [write('POST', `${P}/invoices/project`)],
+    upstream: [write('POST', `${P}/invoices/project`), read(`${P}/invoices`)],
     functions: ['invoice.issue'],
-    handler: async (client, input) => writeAnswer(await client.post(`${P}/invoices/project`, { reference: input.projectNumber })),
+    handler: async (client, input) => {
+      const raw = await client.post(`${P}/invoices/project`, { reference: input.projectNumber });
+      try {
+        return writeAnswer(raw);
+      } catch (error) {
+        // E-Komplet: when the creator cannot be set, or the invoice cannot be read after it was made, the answer is an
+        // error, yet "the invoice exists and must not be created again". So the project's drafts are read and shown.
+        if (!(error instanceof EkompletUnknownOutcomeError)) throw error;
+        const drafts = await projectDrafts(client, input.projectNumber).catch(() => undefined);
+        if (!drafts || drafts.length === 0) throw error;
+        return { warning: PROJECT_INVOICE_UNCERTAIN_TEXT, draftInvoices: drafts };
+      }
+    },
   }),
   t('update_invoice_texts', 'Update Invoice Texts', {
     description: `Change the texts on a draft sales invoice (fakturagrundlag): work description, project description, billing note and work notes. Only the fields given change. The invoice is read first; a booked or sent invoice is not changed. ${CHANGE_NOTE}`,
@@ -2024,7 +2332,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       }),
   }),
   t('update_invoice_lines', 'Update Invoice Lines', {
-    description: `Change up to 200 lines of draft invoices (fakturagrundlag). Each line and its invoice are read just before, and only the fields given change; a line on an invoice that is not a draft is not changed. ${CHANGE_NOTE}`,
+    description: `Change up to 200 lines of draft invoices (fakturagrundlag). Each line and its invoice are read just before; a line on an invoice that is not a draft is not changed. The fields given change, and the text, quantity, price, cost, unit, item number, account, date, item state and dimensions the line has are sent back as they are. E-Komplet does not give a line's VAT type, EAN, ordering or catalog in its answer, so give those again when the line has them, or they may be cleared. A line with a discount needs saleDiscount. ${CHANGE_NOTE}`,
     inputShape: { items: batchItems(invoiceLineUpdateRow, 200) },
     outputShape: batchOutputShape(),
     annotations: WRITE_TOOL_ANNOTATIONS,
@@ -2079,7 +2387,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
       if (input.customerId === undefined && input.quickCustomerName === undefined) {
         throw new Error('Give customerId or quickCustomerName.');
       }
-      return writeAnswer(await client.post(`${P}/offers`, [offerBody(input)]));
+      return writeAnswer(await client.post(`${P}/offers`, [offerBody(input)]), { allOrNothing: true });
     },
   }),
   t('update_offer', 'Update Offer', {
@@ -2091,7 +2399,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     functions: [],
     handler: async (client, input) => {
       const { offerId, ...fields } = input;
-      return writeAnswer(await client.put(`${P}/offers`, [{ ...offerBody(fields), id: offerId }]));
+      return writeAnswer(await client.put(`${P}/offers`, [{ ...offerBody(fields), id: offerId }]), { allOrNothing: true });
     },
   }),
   t('update_offer_texts', 'Update Offer Texts', {
@@ -2113,6 +2421,7 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
         input.items,
         row => client.put(`${P}/offers/texts`, [compact({ offerID: row.offerId, title: row.title, description: row.description, note: row.note })]),
         uniqueBy(input.items, row => row.offerId, 'offer'),
+        { allOrNothing: true },
       ),
   }),
   t('add_offer_lines', 'Add Offer Lines', {
@@ -2124,7 +2433,8 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
     batch: { maxItems: 200, itemLogFields: ['offerId', 'lineType', 'quantity', 'salesPrice'] },
     // Offer lines are none of the business functions (src/functions.ts).
     functions: [],
-    handler: async (client, input) => sendRows(input.items, (row: OfferLineRow) => client.post(`${P}/offers/lines`, [offerLineBody(row)])),
+    handler: async (client, input) =>
+      sendRows(input.items, (row: OfferLineRow) => client.post(`${P}/offers/lines`, [offerLineBody(row)]), undefined, { allOrNothing: true }),
   }),
   t('update_offer_lines', 'Update Offer Lines', {
     description: `Change up to 200 offer lines by id. Each line is read just before, and only the fields given change; the rest stay as they are. ${CHANGE_NOTE}`,
@@ -2148,44 +2458,56 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
           return client.put(`${P}/offers/lines`, [mergedOfferLine(current, change, row.lineId)]);
         },
         uniqueBy(input.items, row => row.lineId, 'line'),
+        { allOrNothing: true },
       ),
   }),
 
   /* ================================================================ changes: budgets and setup */
   t('save_budget', 'Save Budget', {
-    description: `Create a financial budget for an account and a period, or change one by id: amount, account, department, carrier and purpose. ${CHANGE_NOTE}`,
+    description: `Create a financial budget for an account and a period, or change one by id: amount, account, department, carrier and purpose. A change reads the budget just before, and only the fields given change. ${CHANGE_NOTE}`,
     inputShape: {
       budgetId: intId.optional().describe('Change this budget; leave out to create one.'),
       description: shortText(300).optional(),
-      startDate: dateSchema,
-      endDate: dateSchema,
-      amount: money,
-      accountId: intId.describe('The account (finanskonto) the budget is for.'),
+      startDate: dateSchema.optional().describe('Needed for a new budget.'),
+      endDate: dateSchema.optional().describe('Needed for a new budget.'),
+      amount: money.optional().describe('Needed for a new budget.'),
+      accountId: intId.optional().describe('The account (finanskonto) the budget is for. Needed for a new budget.'),
       departmentId: intId.optional(),
       carrierId: intId.optional(),
       purposeId: intId.optional(),
     },
     annotations: WRITE_TOOL_ANNOTATIONS,
-    upstream: [write('POST', `${P}/budgets`)],
+    upstream: [read(`${P}/budgets/{budgetId}`), write('POST', `${P}/budgets`)],
     // A budget is none of the business functions (src/functions.ts).
     functions: [],
-    handler: async (client, input) =>
-      writeAnswer(
+    handler: async (client, input) => {
+      let current: Row = {};
+      if (input.budgetId !== undefined) {
+        // The upsert writes the budget as it is sent: what the call does not give is taken from the budget now.
+        const found = rowsOf(readAnswer(await client.get(`${P}/budgets/${seg(input.budgetId, 'budgetId')}`))).find(row => num(row.id) === input.budgetId);
+        if (!found) throw new BatchRowNotSentError('Not sent: E-Komplet has no budget with that id on this site.');
+        current = found;
+      } else if (input.startDate === undefined || input.endDate === undefined || input.amount === undefined || input.accountId === undefined) {
+        throw new BatchRowNotSentError('Not sent: a new budget needs startDate, endDate, amount and accountId.');
+      }
+      const kept = (value: unknown) => (value === null ? undefined : value);
+      return writeAnswer(
         await client.post(
           `${P}/budgets`,
           compact({
             id: input.budgetId,
-            description: input.description,
-            startDate: dateTime(input.startDate),
-            endDate: dateTime(input.endDate),
-            amount: input.amount,
-            finAccountID: input.accountId,
-            dimensionDepartmentID: input.departmentId,
-            dimensionCarrierID: input.carrierId,
-            dimensionPurposeID: input.purposeId,
+            description: input.description ?? text(current.description) ?? undefined,
+            startDate: dateTime(input.startDate) ?? text(current.startDate) ?? undefined,
+            endDate: dateTime(input.endDate) ?? text(current.endDate) ?? undefined,
+            amount: input.amount ?? num(current.amount) ?? undefined,
+            finAccountID: input.accountId ?? num(current.finAccountID) ?? undefined,
+            dimensionDepartmentID: input.departmentId ?? kept(current.dimensionDepartmentID),
+            dimensionCarrierID: input.carrierId ?? kept(current.dimensionCarrierID),
+            dimensionPurposeID: input.purposeId ?? kept(current.dimensionPurposeID),
           }),
         ),
-      ),
+      );
+    },
   }),
   t('save_dimension', 'Save Dimension', {
     description: `Create a department, carrier (bærer) or purpose (formål), or change or deactivate one by id. These are the site's setup. ${CHANGE_NOTE}`,
@@ -2320,6 +2642,51 @@ export const EKOMPLET_TOOLS: ToolDefinition[] = [
   }),
 ];
 
+/** Bank fields in E-Komplet's answers (the supplier's or the company's account): left out of every read here. */
+const BANK_FIELDS: ReadonlySet<string> = new Set([
+  'iban',
+  'swift',
+  'swiftbic',
+  'accountNumber',
+  'registrationNumber',
+  'bankNumber',
+  'fiNumber',
+  'fiAccount',
+  'fiType',
+  'fiCode',
+]);
+
+/** A copy of an answer without bank fields (BANK_FIELDS), at any depth. No tool needs them to do its job. */
+function withoutBankFields(value: unknown, depth = 0): unknown {
+  if (depth > 64 || typeof value !== 'object' || value === null) return value;
+  if (Array.isArray(value)) return value.map(entry => withoutBankFields(entry, depth + 1));
+  return Object.fromEntries(
+    Object.entries(value as Row)
+      .filter(([key]) => !BANK_FIELDS.has(key))
+      .map(([key, entry]) => [key, withoutBankFields(entry, depth + 1)]),
+  );
+}
+
+/** Our text when E-Komplet reported an error on a project invoice and the project has draft invoices. */
+export const PROJECT_INVOICE_UNCERTAIN_TEXT =
+  "E-Komplet reported an error on the invoice, but it may have made it all the same: these are the project's draft invoices now. Do not create it again; check them in E-Komplet.";
+
+/** The draft invoices (fakturagrundlag) of the project with this number, in a short form. */
+async function projectDrafts(client: UpstreamClient, projectNumber: string): Promise<Row[]> {
+  const answer = readAnswer(
+    await client.get(`${P}/invoices`, { searchAttribute: 'ProjectReference', searchOperator: 'Equals', search: projectNumber, page: 1, pagesize: 100 }),
+  );
+  return rowsOf(answer)
+    .filter(row => row.isDraft === true)
+    .map(row => ({
+      invoiceId: idOf(row.id),
+      date: text(row.date)?.slice(0, 10) ?? null,
+      createdDate: text(row.createdDate) ?? null,
+      total: num(row.price),
+      title: text(row.title),
+    }));
+}
+
 /** The path for a list of contacts or addresses: by one owner, by id, or all. */
 function byOne(
   resource: 'associatedpeople' | 'associatedaddresses',
@@ -2338,10 +2705,10 @@ function byOne(
   return owner ? `${P}/${resource}/${owner}/${seg(value, 'id')}` : `${P}/${resource}/${seg(value, 'id')}`;
 }
 
-function worksheetBody(row: WorksheetRow) {
+function worksheetBody(row: WorksheetRow, projectId: number) {
   return compact({
     externalWorksheetDTO: compact({
-      projectID: row.projectId,
+      projectID: projectId,
       fitterID: row.employeeId,
       startDate: dateTime(row.startDate),
       startTime: dateTime(row.startTime),
@@ -2369,13 +2736,41 @@ function worksheetBody(row: WorksheetRow) {
   });
 }
 
-function worksheetUpdateBody(row: WorksheetUpdateRow) {
+/** A worksheet's start date and status as E-Komplet gives them now, read just before a change. */
+interface WorksheetNow {
+  startDate: string;
+  status: 0 | 1 | 2;
+}
+
+/** E-Komplet's primary status names (statusEnum) for the three statuses the API may set. */
+const WORKSHEET_STATUS_NAMES: Record<string, 0 | 1 | 2> = { notstarted: 0, inprogress: 1, partiallycompleted: 2 };
+
+/**
+ * A worksheet as E-Komplet gives it now: its start date and status. PATCH /worksheets cannot leave them out (they are not
+ * nullable, and a status change needs the worksheet's current start date), so both are always sent: the current ones
+ * unless new ones are given. A worksheet that is completed, closed or exported cannot be changed by the API's three
+ * statuses, and is refused before anything is sent.
+ */
+async function currentWorksheet(client: UpstreamClient, worksheetId: number): Promise<WorksheetNow> {
+  const row = rowsOf(readAnswer(await client.get(`${P}/worksheets/${seg(worksheetId, 'worksheetId')}`))).find(entry => num(entry.id) === worksheetId);
+  if (!row) throw new BatchRowNotSentError('Not sent: E-Komplet has no worksheet with that id on this site.');
+  const startDate = text(row.startDate);
+  const named = (text(row.statusEnum) ?? '').replace(/[\s_-]/g, '').toLowerCase();
+  const status = typeof row.statusEnum === 'number' && [0, 1, 2].includes(row.statusEnum) ? (row.statusEnum as 0 | 1 | 2) : WORKSHEET_STATUS_NAMES[named];
+  if (status === undefined) {
+    throw new BatchRowNotSentError('Not sent: the worksheet is completed, closed or exported (or its status is unknown); E-Komplet does not let the API change it.');
+  }
+  if (startDate === null) throw new BatchRowNotSentError('Not sent: E-Komplet gave no start date for the worksheet, and a change must send it.');
+  return { startDate, status };
+}
+
+function worksheetUpdateBody(row: WorksheetUpdateRow, current: WorksheetNow) {
   return compact({
     worksheetID: row.worksheetId,
     fitterID: row.employeeId,
     projectID: row.projectId,
-    startDate: dateTime(row.startDate),
-    status: row.status === undefined ? undefined : WORKSHEET_STATUS[row.status],
+    startDate: dateTime(row.startDate) ?? current.startDate,
+    status: row.status === undefined ? current.status : WORKSHEET_STATUS[row.status],
     description: row.description,
     fitterNote: row.employeeNote,
     projectCostCodeID: row.projectCostCodeId,
@@ -2485,6 +2880,52 @@ export function registerTools(server: McpServer, client: RedactingClient): void 
   }
 }
 
+/* ------------------------------------------------------------------ the outcome of a failed change */
+
+const CHANGE_OUTCOME = new WeakMap<object, ChangeOutcome>();
+
+/**
+ * The outcome of a change tool's call that ended in an error, as executeTool noted it: `not_sent` when no write request
+ * was made, `refused` when E-Komplet answered the one write and did nothing, `unknown` when the change may have been
+ * carried out. Undefined for a read tool's error. A host shows it as a field next to the text (GatewayToolResult).
+ */
+export function changeOutcomeOf(error: unknown): ChangeOutcome | undefined {
+  return typeof error === 'object' && error !== null ? CHANGE_OUTCOME.get(error) : undefined;
+}
+
+function noteOutcome(error: unknown, outcome: ChangeOutcome): void {
+  if (typeof error === 'object' && error !== null && !CHANGE_OUTCOME.has(error)) CHANGE_OUTCOME.set(error, outcome);
+}
+
+/** The outcome of an error, from what it is and how many write requests the call made before it. */
+function outcomeOfError(error: unknown, writes: number): ChangeOutcome {
+  if (writes === 0) return 'not_sent';
+  if (writes === 1 && error instanceof EkompletRefusedError) return 'refused';
+  if (writes === 1 && error instanceof EkompletHttpError && error.status >= 400 && error.status < 500 && error.status !== 408) return 'refused';
+  return 'unknown';
+}
+
+/** A view of the client that counts the write requests (POST, PUT, PATCH, DELETE) it was asked to make. */
+function countingWrites(client: UpstreamClient): { client: UpstreamClient; writes: () => number } {
+  let writes = 0;
+  const counted = <T>(call: () => Promise<T>): Promise<T> => {
+    writes += 1;
+    return call();
+  };
+  return {
+    client: {
+      get: (path, query) => client.get(path, query),
+      getBinary: (path, query) => client.getBinary(path, query),
+      search: (path, body, query) => client.search(path, body, query),
+      post: (path, body, query) => counted(() => client.post(path, body, query)),
+      put: (path, body) => counted(() => client.put(path, body)),
+      patch: (path, body) => counted(() => client.patch(path, body)),
+      delete: (path, body) => counted(() => client.delete(path, body)),
+    },
+    writes: () => writes,
+  };
+}
+
 /** Optional call context supplied by an embedding host. */
 export interface CallContext {
   /** Caller identity, recorded in audit events. */
@@ -2539,7 +2980,9 @@ export async function executeTool(
       { requestId, tool: tool.name, caller, action: 'policy_denied', target, reason: inputPolicy.reason },
       { redactor },
     );
-    throw new Error(inputPolicy.reason);
+    const denied = new Error(inputPolicy.reason);
+    if (!tool.annotations.readOnlyHint) noteOutcome(denied, 'not_sent');
+    throw denied;
   }
 
   // Write tools fail closed: no write runs without its start record.
@@ -2549,8 +2992,10 @@ export async function executeTool(
   );
   const startedAt = performance.now();
 
+  // A change tool's client counts its write requests, so an error can say whether anything was sent (changeOutcomeOf).
+  const counting = tool.annotations.readOnlyHint ? undefined : countingWrites(client);
   try {
-    const handlerClient = tool.annotations.readOnlyHint ? readOnlyClient(client, tool.name) : client;
+    const handlerClient = counting ? counting.client : readOnlyClient(client, tool.name);
     const result = await tool.handler(handlerClient, input as never);
     const batch = asBatchOutcome(tool, result);
     await writeAuditEvent({
@@ -2574,6 +3019,7 @@ export async function executeTool(
       durationMs: Math.round(performance.now() - startedAt),
       error,
     }, { redactor });
+    if (counting) noteOutcome(error, outcomeOfError(error, counting.writes()));
     throw error;
   }
 }

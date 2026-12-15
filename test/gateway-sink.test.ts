@@ -125,12 +125,13 @@ describe('failure texts', () => {
       siteName: 'testsite', baseUrl: BASE,
       maxAttempts: 1,
       policy: { enableWrites: true },
-      fetchImpl: async () => json({ data: { failures: ['Vendor diagnostic'], errors: ['Vendor diagnostic'] } }),
+      // `warnings`, not `errors`: a read whose envelope has a non-empty `errors` list is an error of its own (0.2.0).
+      fetchImpl: async () => json({ data: { failures: ['Vendor diagnostic'], warnings: ['Vendor diagnostic'] } }),
     });
     for (const result of [await gw.callTool('get_project', { reference: 'x' }), await gw.callTool('create_customer', { name: 'n' })]) {
       expect(JSON.stringify(result)).not.toContain('Vendor');
       expect(result.structuredContent).toMatchObject({
-        data: { failures: [{ message: 'E-Komplet API request failed.' }], errors: [{ message: 'E-Komplet API request failed.' }] },
+        data: { failures: [{ message: 'E-Komplet API request failed.' }], warnings: [{ message: 'E-Komplet API request failed.' }] },
       });
     }
   });
@@ -161,7 +162,7 @@ describe('round 8', () => {
 
   it('reduces every element of a failure list, whatever its fields, also below a wrapper', async () => {
     for (const body of [
-      { data: { failures: [{ reason: 'Vendor diagnostic' }], errors: [{ code: 'Vendor diagnostic' }] } },
+      { data: { failures: [{ reason: 'Vendor diagnostic' }], warnings: [{ code: 'Vendor diagnostic' }] } },
       { failures: [{ code: 'Vendor diagnostic' }] },
     ]) {
       const gw = createEkompletGateway({

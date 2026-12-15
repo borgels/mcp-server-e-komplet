@@ -233,7 +233,7 @@ describe('round 6 of the threat model', () => {
         json({
           failures: [{ status: 403, message: 'Vendor diagnostic' }],
           metadata: { status: 401, error: null, message: 'Vendor diagnostic' },
-          errors: [{ message: 'Vendor diagnostic' }],
+          warnings: [{ message: 'Vendor diagnostic' }],
           rows: [{ status: 200, message: 'kept' }],
         }),
     });
@@ -241,7 +241,7 @@ describe('round 6 of the threat model', () => {
     expect(result.structuredContent).toEqual({
       failures: [{ status: 403, message: 'E-Komplet API request failed with HTTP 403' }],
       metadata: { status: 401, error: 'E-Komplet API request failed with HTTP 401' },
-      errors: [{ message: 'E-Komplet API request failed.' }],
+      warnings: [{ message: 'E-Komplet API request failed.' }],
       rows: [{ status: 200, message: 'kept' }],
     });
   });

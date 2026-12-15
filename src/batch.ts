@@ -45,6 +45,12 @@ export interface BatchItemOutcome {
   reason?: string;
   /** The HTTP status the system answered the row with, when it did. */
   httpStatus?: number;
+  /**
+   * For a `failed` or `unknown` row, when the server knows it: `not_sent` (nothing was sent for it), `refused` (the
+   * system answered and did nothing) or `unknown` (it may have been carried out). A field, so a host need not read the
+   * reason's words.
+   */
+  outcome?: 'not_sent' | 'refused' | 'unknown';
 }
 
 export interface BatchOutcome {
@@ -137,6 +143,10 @@ export function batchOutputShape(result: z.ZodType = z.unknown()) {
           result: result.optional(),
           reason: z.string().optional(),
           httpStatus: z.number().int().optional(),
+          outcome: z
+            .enum(['not_sent', 'refused', 'unknown'])
+            .optional()
+            .describe('For a row not carried out: not_sent (nothing sent), refused (the system did nothing) or unknown (may have been carried out).'),
         }),
       )
       .describe('One outcome per row, in the order of items.'),
